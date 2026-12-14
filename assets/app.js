@@ -297,11 +297,7 @@
   }
 
   function renderAlerts(ctx) {
-    const meta = state.data.meta;
-    const container = $("alerts-stack");
-    const items = [];
-
-    // 历史回放横幅
+    // 历史回放横幅（仅在切换查看历史交易日快照时提示）
     const replayBanner = $("replay-banner");
     if (!ctx.isLatest) {
       replayBanner.classList.remove("hidden");
@@ -310,46 +306,10 @@
       replayBanner.classList.add("hidden");
     }
 
-    // 动态风控预警（基于当前所选快照日期实时计算）
-    if (ctx.row && ctx.row.drawdown <= meta.drawdownThreshold) {
-      items.push({
-        level: "danger",
-        title: "净值回撤触发风控预警",
-        detail: `${ctx.snapDate} 动态回撤 ${fmtPct(ctx.row.drawdown)}，已突破 ${fmtPct(meta.drawdownThreshold, 1)} 警戒线`,
-      });
-    }
-    for (const h of ctx.holdings) {
-      if (h.weight > meta.singlePositionLimit) {
-        items.push({
-          level: "warning",
-          title: `单股集中度预警：${h.name} (${h.code})`,
-          detail: `占总资产 ${fmtPct(h.weight, 1)}，超过 ${fmtPct(meta.singlePositionLimit, 1)} 上限`,
-        });
-      }
-    }
-
-    // 数据巡检提示（如同名异码提示）
-    if (ctx.isLatest && state.data.dataWarnings && state.data.dataWarnings.length) {
-      for (const w of state.data.dataWarnings) {
-        items.push({ level: "info", title: "数据巡检提醒", detail: w });
-      }
-    }
-
-    if (!items.length) {
-      container.classList.add("hidden");
-      container.innerHTML = "";
-      return;
-    }
-
-    container.classList.remove("hidden");
-    container.innerHTML = items
-      .map(
-        (a) => `
-      <div class="alert-bar ${a.level}">
-        <div class="alert-text"><strong>${escapeHtml(a.title)}</strong>${escapeHtml(a.detail)}</div>
-      </div>`
-      )
-      .join("");
+    // 按要求不展示风控预警与顶部提示横幅，保持看板清爽简洁
+    const container = $("alerts-stack");
+    container.classList.add("hidden");
+    container.innerHTML = "";
   }
 
   function renderKpis(ctx) {
@@ -364,7 +324,9 @@
       ? `核心资产与绩效指标概览（截至 ${ctx.snapDate}）`
       : `历史快照指标回放（${ctx.snapDate}）`;
 
-    const ddTriggered = r.drawdown <= meta.drawdownThreshold;
+    const maxDDRow = ctx.slicedLedger.length
+      ? ctx.slicedLedger.reduce((minR, curR) => (curR.drawdown < minR.drawdown ? curR : minR), ctx.slicedLedger[0])
+      : null;
     const cashSubText =
       r.cashSource === "auto"
         ? "由银证转账自动承接"
@@ -433,9 +395,7 @@
         value: fmtPct(ctx.maxDD, 2),
         valClass: ctx.maxDD < 0 ? "txt-down" : "txt-flat",
         subLeft: `当前回撤 <span class="num">${fmtPct(r.drawdown, 2)}</span>`,
-        subRight: ddTriggered
-          ? `<span class="status-tag warn">⚠ 触发预警</span>`
-          : `<span class="status-tag ok">✓ 风险可控</span>`,
+        subRight: maxDDRow ? `极值日 ${maxDDRow.date.slice(5)}` : "-",
       },
     ];
 
@@ -823,7 +783,6 @@
 
     const rowsHtml = list
       .map((h) => {
-        const over = h.weight > limit;
         const barW = Math.min(100, Math.round(h.weight * 100));
         return `
         <tr class="clickable" data-symbol="${escapeHtml(h.name)}" title="点击查看该标的逐日持仓与价格走势">
@@ -839,8 +798,8 @@
           <td class="num ${pnlClass(h.pnlPct)}"><strong>${fmtPct(h.pnlPct, 2, true)}</strong></td>
           <td class="num">
             <div class="weight-cell">
-              <div class="weight-bar"><div class="weight-bar-fill ${over ? "over" : ""}" style="width:${barW}%"></div></div>
-              <span style="${over ? "color:#b45309;font-weight:700;" : ""}">${fmtPct(h.weight, 1)}${over ? " ⚠" : ""}</span>
+              <div class="weight-bar"><div class="weight-bar-fill" style="width:${barW}%"></div></div>
+              <span>${fmtPct(h.weight, 1)}</span>
             </div>
           </td>
           <td class="center"><span class="link-action">走势 →</span></td>
@@ -905,7 +864,6 @@
 
     const html = rows
       .map((r) => {
-        const ddWarn = r.drawdown <= ddLimit;
         return `
         <tr class="clickable" data-date="${r.date}" title="点击切换至当日快照">
           <td class="center num"><strong>${r.date}</strong></td>
@@ -921,7 +879,7 @@
           <td class="num ${pnlClass(r.cumPnl)}"><strong>${fmtMoney(r.cumPnl, true)}</strong></td>
           <td class="num ${pnlClass(r.cumReturn)}">${fmtPct(r.cumReturn, 2, true)}</td>
           <td class="num" style="color:#1d4ed8;font-weight:700;">${fmtNav(r.nav)}</td>
-          <td class="num" style="${ddWarn ? "color:#b45309;background:#fffbeb;font-weight:700;" : r.drawdown < 0 ? "color:var(--color-down);" : ""}">${fmtPct(r.drawdown, 2)}</td>
+          <td class="num" style="${r.drawdown < 0 ? "color:var(--color-down);" : ""}">${fmtPct(r.drawdown, 2)}</td>
           <td class="left" style="color:#64748b;max-width:220px;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(r.note || "-")}</td>
         </tr>`;
       })
