@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
   <title>股票投资组合 · 内部净值与持仓监控看板</title>
-  <link rel="stylesheet" href="./assets/styles.css?v=20261214b" />
+  <link rel="stylesheet" href="./assets/styles.css?v=20261214c" />
   <!-- ECharts 5 主 CDN + 多源容灾加载，保障海内外与微信浏览器极速打开 -->
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"
           onerror="this.onerror=null;this.src='https://unpkg.com/echarts@5.5.1/dist/echarts.min.js';"></script>
@@ -15,7 +15,7 @@
 <body>
 
   <!-- ======================================================================
-       1. 内部访问密码验证锁屏门（PBKDF2 + AES-256-GCM 端到端本地解密）
+       1. 内部访问密码验证锁屏门（Supabase 云端 PBKDF2 鉴权 + 签名令牌）
        ====================================================================== -->
   <section id="login-gate" class="login-gate">
     <div id="login-card" class="login-card">
@@ -57,7 +57,7 @@
 
         <button type="submit" id="login-submit-btn" class="btn-login">
           <span id="login-spinner" class="spinner hidden"></span>
-          <span id="login-btn-text">验证并解密查看</span>
+          <span id="login-btn-text">验证并登录查看</span>
         </button>
       </form>
 
@@ -67,9 +67,9 @@
             <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
             <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
           </svg>
-          AES-256-GCM 静态端到端加密
+          Supabase PostgreSQL 云数据库 · RLS 隔离鉴权
         </div>
-        <div>全部持仓与金额均在浏览器本地解密，仓库与网络传输零明文泄露</div>
+        <div>服务端 PBKDF2 密码核验与签名会话令牌，实时同步数据库与盘中行情</div>
       </div>
     </div>
   </section>
@@ -104,6 +104,13 @@
           <button type="button" id="live-quote-btn" class="btn-ghost btn-live" title="实时拉取当前持仓最新行情并计算盘中预估净值">
             <span class="live-dot"></span>
             <span id="live-quote-label">实时行情</span>
+          </button>
+          <button type="button" id="open-trade-modal-btn" class="btn-ghost btn-trade" title="在线录入某日交易持仓变动、收盘现金或银证转账">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 5v14"></path>
+              <path d="M5 12h14"></path>
+            </svg>
+            <span>录入交易</span>
           </button>
           <div class="date-picker-wrap" title="选择任意交易日回看当日持仓与资产快照">
             <span>快照日期</span>
@@ -238,12 +245,163 @@
       </section>
 
       <footer class="page-footer">
-        <div id="footer-sync-info">数据由本地 Excel 加密构建并发布</div>
-        <div>内部专享只读看板 · 请勿向外部人员转发访问密码与页面截图</div>
+        <div id="footer-sync-info">数据由 Supabase PostgreSQL 云数据库实时提供</div>
+        <div>内部专享投研监控看板 · 请勿向外部人员转发访问密码与页面截图</div>
       </footer>
     </main>
   </div>
 
-  <script src="./assets/app.js?v=20261214b"></script>
+  <!-- ======================================================================
+       3. 在线录入交易 / 资金维护模态弹窗（直写 Supabase PostgreSQL）
+       ====================================================================== -->
+  <div id="trade-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="trade-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <div>
+          <h3 id="trade-modal-title" class="modal-title">交易持仓与资金流水维护</h3>
+          <p class="modal-subtitle">保存后直写云端数据库并自动按份额净值法重算全周期绩效</p>
+        </div>
+        <button type="button" id="close-trade-modal-btn" class="modal-close" aria-label="关闭弹窗">&times;</button>
+      </div>
+
+      <div class="modal-tabs" id="modal-tabs">
+        <button type="button" class="modal-tab-btn active" data-mtab="day">录入/编辑当日持仓</button>
+        <button type="button" class="modal-tab-btn" data-mtab="transfer">登记银证转账/分红</button>
+        <button type="button" class="modal-tab-btn" data-mtab="sync">Excel 双向同步指引</button>
+      </div>
+
+      <div id="modal-feedback" class="modal-feedback hidden"></div>
+
+      <!-- Modal Tab 1: 录入/编辑交易日持仓与现金 -->
+      <div id="mpane-day" class="modal-body">
+        <div class="modal-toolbar">
+          <div class="field-inline">
+            <label for="edit-trade-date">交易日期</label>
+            <input type="date" id="edit-trade-date" class="m-input" />
+            <span id="edit-date-status" class="date-status-badge">新增记录</span>
+          </div>
+          <div class="toolbar-btns">
+            <button type="button" id="btn-copy-prev-day" class="btn-m-secondary">复制上日持仓</button>
+            <button type="button" id="btn-fill-live-prices" class="btn-m-teal">自动填入最新价</button>
+            <button type="button" id="btn-add-holding-row" class="btn-m-primary-outline">+ 新增标的</button>
+          </div>
+        </div>
+
+        <div class="modal-table-wrap">
+          <table class="edit-table">
+            <thead>
+              <tr>
+                <th style="width:92px;">代码</th>
+                <th style="width:150px;">标的名称</th>
+                <th style="width:110px;">所属板块</th>
+                <th style="width:100px;">持股数量</th>
+                <th style="width:100px;">持仓成本价</th>
+                <th style="width:100px;">收盘价/现价</th>
+                <th style="width:106px;text-align:right;">预估市值</th>
+                <th style="width:46px;text-align:center;">删</th>
+              </tr>
+            </thead>
+            <tbody id="edit-holdings-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="modal-cash-grid">
+          <div class="m-field">
+            <label for="edit-avail-cash">当日可用现金 (元)</label>
+            <input type="number" step="0.01" id="edit-avail-cash" class="m-input num" placeholder="0.00" />
+          </div>
+          <div class="m-field">
+            <label for="edit-repo-cash">逆回购/货基 (元)</label>
+            <input type="number" step="0.01" id="edit-repo-cash" class="m-input num" placeholder="0.00" />
+          </div>
+          <div class="m-field m-field-wide">
+            <label for="edit-day-note">交易复盘备注（可选）</label>
+            <input type="text" id="edit-day-note" class="m-input" placeholder="例如：加仓07709 200股 / 止盈清仓某标的" />
+          </div>
+        </div>
+
+        <div class="modal-preview-bar" id="edit-day-preview">
+          <span>持仓市值：<strong class="num" id="prev-mv">¥0.00</strong></span>
+          <span>现金合计：<strong class="num" id="prev-cash">¥0.00</strong></span>
+          <span>账户总资产：<strong class="num" id="prev-total">¥0.00</strong></span>
+          <span>股票仓位：<strong class="num" id="prev-pos">0.0%</strong></span>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="btn-cancel-day" class="btn-m-cancel">取消</button>
+          <button type="button" id="btn-save-day" class="btn-m-submit">保存到云端数据库</button>
+        </div>
+      </div>
+
+      <!-- Modal Tab 2: 登记银证转账或现金分红 -->
+      <div id="mpane-transfer" class="modal-body hidden">
+        <div class="transfer-form-grid">
+          <div class="m-field">
+            <label for="tr-date">发生日期</label>
+            <input type="date" id="tr-date" class="m-input" />
+          </div>
+          <div class="m-field">
+            <label for="tr-type">资金类型</label>
+            <select id="tr-type" class="m-input">
+              <option value="银证转入">银证转入（增加净投入）</option>
+              <option value="银证转出">银证转出（减少净投入）</option>
+              <option value="现金分红">现金分红（仅备忘，不影响净投入）</option>
+            </select>
+          </div>
+          <div class="m-field">
+            <label for="tr-amount">发生金额 (元，填正数)</label>
+            <input type="number" step="0.01" min="0.01" id="tr-amount" class="m-input num" placeholder="例如：50000.00" />
+          </div>
+          <div class="m-field">
+            <label for="tr-bank">关联银行 / 券商渠道</label>
+            <input type="text" id="tr-bank" class="m-input" placeholder="例如：招商香港" />
+          </div>
+          <div class="m-field m-field-full">
+            <label for="tr-note">备注说明</label>
+            <input type="text" id="tr-note" class="m-input" placeholder="例如：追加本金 / 提取部分资金" />
+          </div>
+        </div>
+        <div class="modal-tip-box">
+          说明：银证转入/转出会自动按当日份额净值换算增减份额，确保账户单位净值与累计收益率不受出入金干扰。如需删除误录流水，可在主页「银证转账与分红」明细表末尾点击删除。
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btn-cancel-tr" class="btn-m-cancel">取消</button>
+          <button type="button" id="btn-save-tr" class="btn-m-submit">保存资金流水</button>
+        </div>
+      </div>
+
+      <!-- Modal Tab 3: Excel 双向同步指引 -->
+      <div id="mpane-sync" class="modal-body hidden">
+        <div class="sync-guide-list">
+          <div class="sync-guide-item">
+            <div class="sync-step-num">1</div>
+            <div>
+              <h4>平时无交易：全自动运行</h4>
+              <p>打开网页即自动展示实时估值（每 30 秒静默刷新）；每个工作日北京时间 <strong>16:20</strong>，云端任务会自动抓取港股官方收盘价写入 Supabase 数据库并重算净值。</p>
+            </div>
+          </div>
+          <div class="sync-guide-item">
+            <div class="sync-step-num">2</div>
+            <div>
+              <h4>当日发生买卖交易或出入金：网页在线秒改</h4>
+              <p>直接在上方「录入/编辑当日持仓」中点「复制上日持仓」→ 修改变动标的与剩余现金 → 点「自动填入最新价」保存，全员刷新即见最新数据，无需操作电脑 Excel。</p>
+            </div>
+          </div>
+          <div class="sync-guide-item">
+            <div class="sync-step-num">3</div>
+            <div>
+              <h4>本地桌面 Excel 双向同步（按需使用）</h4>
+              <p>若你在桌面 Excel 中批量调整了历史账目，双击项目内 <code>一键发布到GitHub.bat</code> 即可全量覆盖同步至云数据库；若想把每日 16:20 自动收盘和网页端录入的记录补写回桌面 Excel 存档，双击 <code>同步云端记录到桌面Excel.bat</code> 即可。</p>
+            </div>
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="btn-close-sync" class="btn-m-submit">我知道了</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./assets/app.js?v=20261214c"></script>
 </body>
 </html>

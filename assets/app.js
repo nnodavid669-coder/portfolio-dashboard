@@ -4,17 +4,23 @@
 (() => {
   "use strict";
 
-  const SESSION_KEY = "portfolio_internal_auth_v1";
+  const SUPABASE_API_URL = "https://pcyrtwymupndbdrfuray.supabase.co/functions/v1/portfolio-api";
+  const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_Hx-2lD6o-_cwLdG4DOLOAw_m5-snSio";
+  const LEGACY_SESSION_KEY = "portfolio_internal_auth_v1";
+  const TOKEN_STORAGE_KEY = "portfolio_supabase_token_v2";
   const SCHEME_KEY = "portfolio_color_scheme_v1";
   const REMEMBER_DAYS = 7;
 
   // 全局运行时状态
   const state = {
     encPayload: null,
+    authToken: null,
+    backendMode: "supabase", // "supabase" | "offline"
     data: null,
     selectedDate: null,
     pieMode: "symbol",       // "symbol" | "sector"
     activeTab: "holdings",   // "holdings" | "ledger" | "transfers" | "symbol"
+    modalTab: "day",         // "day" | "transfer" | "sync"
     ledgerDesc: true,
     selectedSymbol: null,
     greenUp: false,          // 默认红涨绿跌（false）
@@ -202,32 +208,68 @@
     }
   }
 
-  function saveRememberedPassword(pwd) {
+  function saveSessionToken(token) {
     try {
+      localStorage.removeItem(LEGACY_SESSION_KEY);
       const expiresAt = Date.now() + REMEMBER_DAYS * 24 * 3600 * 1000;
-      localStorage.setItem(SESSION_KEY, JSON.stringify({ p: pwd, exp: expiresAt }));
+      localStorage.setItem(TOKEN_STORAGE_KEY, JSON.stringify({ t: token, exp: expiresAt }));
     } catch (_) {}
   }
 
-  function loadRememberedPassword() {
+  function loadSessionToken() {
     try {
-      const raw = localStorage.getItem(SESSION_KEY);
+      localStorage.removeItem(LEGACY_SESSION_KEY);
+      const raw = localStorage.getItem(TOKEN_STORAGE_KEY);
       if (!raw) return null;
       const obj = JSON.parse(raw);
-      if (!obj || !obj.p || Date.now() > Number(obj.exp || 0)) {
-        localStorage.removeItem(SESSION_KEY);
+      if (!obj || !obj.t || Date.now() > Number(obj.exp || 0)) {
+        localStorage.removeItem(TOKEN_STORAGE_KEY);
         return null;
       }
-      return obj.p;
+      return obj.t;
     } catch (_) {
       return null;
     }
   }
 
-  function clearRememberedPassword() {
+  function clearSessionToken() {
     try {
-      localStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(LEGACY_SESSION_KEY);
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
     } catch (_) {}
+  }
+
+  function getCnTodayStr() {
+    const cn = new Date(Date.now() + 8 * 3600 * 1000);
+    return cn.toISOString().slice(0, 10);
+  }
+
+  async function callPortfolioApi(action, payload = {}, tokenOverride = null) {
+    const headers = {
+      "Content-Type": "application/json",
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+    };
+    const tok = tokenOverride !== null ? tokenOverride : state.authToken;
+    if (tok) {
+      headers["x-portfolio-token"] = tok;
+    }
+    const resp = await fetch(SUPABASE_API_URL, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action, ...payload }),
+    });
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = {};
+    }
+    if (!resp.ok) {
+      const err = new Error(data.error || `云端接口返回异常 (${resp.status})`);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
   }
 
   // ==========================================================================
@@ -470,7 +512,15 @@
     $("hdr-date-badge").textContent = `统计截至：${meta.latestDate}`;
     $("hdr-broker-text").textContent = meta.brokerName ? `券商：${meta.brokerName} ·` : "";
     $("hdr-trading-days").textContent = `已记录 ${meta.tradingDays} 个交易日`;
-    $("footer-sync-info").textContent = `数据来源：${meta.sourceFile} · 最近加密发布时间：${meta.generatedAt}`;
+    $("footer-sync-info").textContent =
+      state.backendMode === "supabase"
+        ? `数据来源：Supabase PostgreSQL 云数据库 · 每日 16:20 自动收盘归档 · 同步时间：${meta.generatedAt}`
+        : `离线加密备份只读模式 · 最近发布时间：${meta.generatedAt}`;
+
+    const tradeBtn = $("open-trade-modal-btn");
+    if (tradeBtn) {
+      tradeBtn.classList.toggle("hidden", state.backendMode !== "supabase");
+    }
 
     // 填充快照日期下拉菜单（最新日期置顶）
     const sel = $("snapshot-date-select");
@@ -1147,6 +1197,7 @@
       return;
     }
 
+    const canEdit = state.backendMode === "supabase";
     const rowsHtml = [...list]
       .reverse()
       .map(
@@ -1159,6 +1210,7 @@
         <td class="num"><span class="pnl-badge ${pillClass(t.netCapital)}">${fmtMoney(t.netCapital, true)}</span></td>
         <td class="center">${escapeHtml(t.bank || "-")}</td>
         <td class="left" style="color:#64748b;">${escapeHtml(t.note || "-")}</td>
+        ${canEdit ? `<td class="center"><button type="button" class="btn-del-transfer" data-id="${t.id}">删除</button></td>` : ""}
       </tr>`
       )
       .join("");
@@ -1174,10 +1226,17 @@
             <th>计入净投入</th>
             <th class="center">关联银行/渠道</th>
             <th class="left">备注说明</th>
+            ${canEdit ? `<th class="center">操作</th>` : ""}
           </tr>
         </thead>
         <tbody>${rowsHtml}</tbody>
       </table>`;
+
+    if (canEdit) {
+      wrap.querySelectorAll(".btn-del-transfer").forEach((btn) => {
+        btn.addEventListener("click", () => deleteTransferRecord(Number(btn.dataset.id)));
+      });
+    }
   }
 
   function renderSymbolTracker() {
@@ -1485,9 +1544,330 @@
     refreshSnapshotViews();
   }
 
+  function applyUpdatedPortfolio(newPortfolio, focusDate = null) {
+    state.data = newPortfolio;
+    state.selectedDate = focusDate || newPortfolio.meta.latestDate;
+    if (state.selectedDate !== newPortfolio.meta.latestDate) {
+      state.liveMode = false;
+    }
+
+    renderHeader();
+    const ctx = getSnapshotContext();
+    renderAlerts(ctx);
+    renderKpis(ctx);
+    renderMainCharts(ctx);
+    renderHoldingsTable(ctx);
+    renderLedgerTable();
+    renderTransfersTable();
+    renderTabTools(ctx);
+    if (state.activeTab === "symbol") {
+      renderSymbolTracker();
+    }
+
+    if (state.selectedDate === newPortfolio.meta.latestDate) {
+      refreshLiveQuotes({ silent: true });
+      startLivePolling();
+    }
+  }
+
+  // ==========================================================================
+  // 8.5 在线交易录入与银证转账维护弹窗（直写 Supabase PostgreSQL）
+  // ==========================================================================
+  function showModalFeedback(msg, type = "error") {
+    const el = $("modal-feedback");
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.className = `modal-feedback ${type}`;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function switchModalTab(tabName) {
+    state.modalTab = tabName;
+    showModalFeedback("");
+    document.querySelectorAll("#modal-tabs .modal-tab-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.mtab === tabName);
+    });
+    ["day", "transfer", "sync"].forEach((t) => {
+      $(`mpane-${t}`).classList.toggle("hidden", t !== tabName);
+    });
+  }
+
+  function createHoldingEditRow(item = {}) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td><input type="text" class="cell-input f-code" value="${escapeHtml(item.code || "")}" placeholder="如 07709" /></td>
+      <td><input type="text" class="cell-input f-name" value="${escapeHtml(item.name || "")}" placeholder="标的名称" /></td>
+      <td><input type="text" class="cell-input f-sector" value="${escapeHtml(item.sector || "科技半导体")}" placeholder="板块" /></td>
+      <td><input type="number" step="any" min="0" class="cell-input num f-shares" value="${item.shares !== undefined ? item.shares : ""}" placeholder="股数" /></td>
+      <td><input type="number" step="any" min="0" class="cell-input num f-cost" value="${item.costPrice !== undefined ? item.costPrice : ""}" placeholder="成本价" /></td>
+      <td><input type="number" step="any" min="0" class="cell-input num f-close" value="${item.closePrice !== undefined ? item.closePrice : ""}" placeholder="收盘/现价" /></td>
+      <td class="num f-mv" style="text-align:right;font-weight:600;color:#0f172a;">¥0.00</td>
+      <td style="text-align:center;"><button type="button" class="btn-del-row" title="删除此标的">&times;</button></td>
+    `;
+    tr.querySelectorAll("input").forEach((inp) => {
+      inp.addEventListener("input", updateEditDayPreview);
+    });
+    tr.querySelector(".btn-del-row").addEventListener("click", () => {
+      tr.remove();
+      updateEditDayPreview();
+    });
+    return tr;
+  }
+
+  function renderEditorRows(rows) {
+    const tbody = $("edit-holdings-tbody");
+    tbody.innerHTML = "";
+    (rows || []).forEach((h) => tbody.appendChild(createHoldingEditRow(h)));
+    updateEditDayPreview();
+  }
+
+  function collectEditorHoldings() {
+    const out = [];
+    document.querySelectorAll("#edit-holdings-tbody tr").forEach((tr) => {
+      const code = tr.querySelector(".f-code").value.trim();
+      const name = tr.querySelector(".f-name").value.trim() || code;
+      const sector = tr.querySelector(".f-sector").value.trim() || "其他板块";
+      const shares = Number(tr.querySelector(".f-shares").value || 0);
+      const costPrice = Number(tr.querySelector(".f-cost").value || 0);
+      const closePrice = Number(tr.querySelector(".f-close").value || 0);
+      if (code && shares > 0) {
+        out.push({ code, name, sector, shares, costPrice, closePrice });
+      }
+    });
+    return out;
+  }
+
+  function updateEditDayPreview() {
+    let totalMv = 0;
+    document.querySelectorAll("#edit-holdings-tbody tr").forEach((tr) => {
+      const sh = Number(tr.querySelector(".f-shares").value || 0);
+      const px = Number(tr.querySelector(".f-close").value || 0);
+      const mv = Number.isFinite(sh * px) ? sh * px : 0;
+      totalMv += mv;
+      tr.querySelector(".f-mv").textContent = fmtMoney(mv);
+    });
+    const avail = Number($("edit-avail-cash").value || 0);
+    const repo = Number($("edit-repo-cash").value || 0);
+    const cash = avail + repo;
+    const total = totalMv + cash;
+    const pos = total > 0 ? totalMv / total : 0;
+    $("prev-mv").textContent = fmtMoney(totalMv);
+    $("prev-cash").textContent = fmtMoney(cash);
+    $("prev-total").textContent = fmtMoney(total);
+    $("prev-pos").textContent = fmtPct(pos, 1);
+  }
+
+  function loadDateIntoEditor(dateStr, forceCopyPrev = false) {
+    if (!state.data) return;
+    const ledger = state.data.dailyLedger || [];
+    const existingRow = !forceCopyPrev ? ledger.find((r) => r.date === dateStr) : null;
+    const badge = $("edit-date-status");
+
+    if (existingRow) {
+      badge.textContent = "编辑已有交易日";
+      badge.className = "date-status-badge existing";
+      const hList = (state.data.holdingsByDate && state.data.holdingsByDate[dateStr]) || [];
+      renderEditorRows(hList);
+      $("edit-avail-cash").value = Number(existingRow.availCash || 0).toFixed(2);
+      $("edit-repo-cash").value = Number(existingRow.repoCash || 0).toFixed(2);
+      $("edit-day-note").value = existingRow.note || "";
+      updateEditDayPreview();
+      return;
+    }
+
+    // 新增日期：自动寻找该日期之前的最近一个交易日作为预填基线
+    const prevRows = ledger.filter((r) => r.date < dateStr);
+    const baseRow = prevRows.length ? prevRows[prevRows.length - 1] : (ledger.length ? ledger[ledger.length - 1] : null);
+    badge.textContent = baseRow ? `新增日期（已预填 ${baseRow.date} 持仓）` : "新增交易日";
+    badge.className = "date-status-badge";
+    if (baseRow) {
+      const baseHoldings = (state.data.holdingsByDate && state.data.holdingsByDate[baseRow.date]) || [];
+      // 若当前已有盘中实时报价，自动用实时现价填好，省去手动输入
+      const prefilled = baseHoldings.map((h) => ({
+        ...h,
+        closePrice: state.liveQuotes && state.liveQuotes[h.code] ? state.liveQuotes[h.code].price : h.closePrice,
+      }));
+      renderEditorRows(prefilled);
+      $("edit-avail-cash").value = Number(baseRow.availCash || 0).toFixed(2);
+      $("edit-repo-cash").value = Number(baseRow.repoCash || 0).toFixed(2);
+      $("edit-day-note").value = "";
+    } else {
+      renderEditorRows([]);
+      $("edit-avail-cash").value = "0.00";
+      $("edit-repo-cash").value = "0.00";
+      $("edit-day-note").value = "";
+    }
+    updateEditDayPreview();
+  }
+
+  function openTradeModal(defaultTab = "day") {
+    if (!state.data) return;
+    if (state.backendMode !== "supabase") {
+      alert("当前处于离线只读备份模式，请恢复网络连接重新登录后再在线录入交易。");
+      return;
+    }
+    const today = getCnTodayStr();
+    $("edit-trade-date").value = today;
+    $("tr-date").value = today;
+    $("tr-amount").value = "";
+    $("tr-note").value = "";
+    if (!$("tr-bank").value) {
+      const lastTr = (state.data.transfers || []).slice(-1)[0];
+      if (lastTr && lastTr.bank) $("tr-bank").value = lastTr.bank;
+    }
+    loadDateIntoEditor(today, false);
+    switchModalTab(defaultTab);
+    $("trade-modal").classList.remove("hidden");
+  }
+
+  function closeTradeModal() {
+    $("trade-modal").classList.add("hidden");
+    showModalFeedback("");
+  }
+
+  async function fillLivePricesInEditor() {
+    const rows = Array.from(document.querySelectorAll("#edit-holdings-tbody tr"));
+    const codes = rows.map((tr) => tr.querySelector(".f-code").value.trim()).filter(Boolean);
+    if (!codes.length) {
+      showModalFeedback("请先填写至少一只标的的代码。");
+      return;
+    }
+    const btn = $("btn-fill-live-prices");
+    btn.disabled = true;
+    btn.textContent = "拉取最新价中...";
+    showModalFeedback("");
+    try {
+      const quotes = await fetchLiveQuotesBrowser(codes);
+      let updated = 0;
+      rows.forEach((tr) => {
+        const c = tr.querySelector(".f-code").value.trim();
+        if (c && quotes[c]) {
+          tr.querySelector(".f-close").value = quotes[c].price;
+          updated += 1;
+        }
+      });
+      updateEditDayPreview();
+      showModalFeedback(`已自动填入 ${updated} 只标的的最新实时报价。`, "success");
+    } catch (err) {
+      showModalFeedback(err.message || "拉取最新行情失败，请手动填写收盘价。");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "自动填入最新价";
+    }
+  }
+
+  async function handleSaveDay() {
+    const tradeDate = $("edit-trade-date").value.trim();
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(tradeDate)) {
+      showModalFeedback("请选择有效的交易日期。");
+      return;
+    }
+    const availCash = Number($("edit-avail-cash").value || 0);
+    const repoCash = Number($("edit-repo-cash").value || 0);
+    const note = $("edit-day-note").value.trim();
+    const holdings = collectEditorHoldings();
+
+    const btn = $("btn-save-day");
+    btn.disabled = true;
+    btn.textContent = "正在写入云库...";
+    showModalFeedback("");
+    try {
+      const resp = await callPortfolioApi("save_day", {
+        tradeDate,
+        availCash,
+        repoCash,
+        note,
+        holdings,
+      });
+      if (resp && resp.portfolio) {
+        applyUpdatedPortfolio(resp.portfolio, tradeDate);
+      }
+      showModalFeedback(`${tradeDate} 持仓与现金已保存至云端数据库，全周期净值已重算！`, "success");
+      setTimeout(() => closeTradeModal(), 700);
+    } catch (err) {
+      if (err.status === 401) {
+        alert("登录会话已过期，请重新输入密码登录。");
+        lockDashboard();
+        return;
+      }
+      showModalFeedback(err.message || "保存失败，请检查网络后重试。");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "保存到云端数据库";
+    }
+  }
+
+  async function handleSaveTransfer() {
+    const transferDate = $("tr-date").value.trim();
+    const transferType = $("tr-type").value;
+    const amount = Number($("tr-amount").value || 0);
+    const bank = $("tr-bank").value.trim();
+    const note = $("tr-note").value.trim();
+
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(transferDate) || !Number.isFinite(amount) || amount <= 0) {
+      showModalFeedback("请填写有效的发生日期以及大于 0 的发生金额。");
+      return;
+    }
+
+    const btn = $("btn-save-tr");
+    btn.disabled = true;
+    btn.textContent = "正在写入云库...";
+    showModalFeedback("");
+    try {
+      const resp = await callPortfolioApi("add_transfer", {
+        transferDate,
+        transferType,
+        amount,
+        bank,
+        note,
+      });
+      if (resp && resp.portfolio) {
+        applyUpdatedPortfolio(resp.portfolio, resp.portfolio.meta.latestDate);
+      }
+      showModalFeedback(`${transferDate} ${transferType} ${fmtMoney(amount)} 已入库并重算净值！`, "success");
+      setTimeout(() => closeTradeModal(), 700);
+    } catch (err) {
+      if (err.status === 401) {
+        alert("登录会话已过期，请重新输入密码登录。");
+        lockDashboard();
+        return;
+      }
+      showModalFeedback(err.message || "保存资金流水失败，请稍后重试。");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "保存资金流水";
+    }
+  }
+
+  async function deleteTransferRecord(id) {
+    if (!id) return;
+    if (!confirm("确认删除这条资金流水记录吗？删除后系统将自动按份额净值法重算全周期净值。")) {
+      return;
+    }
+    try {
+      const resp = await callPortfolioApi("delete_transfer", { id });
+      if (resp && resp.portfolio) {
+        applyUpdatedPortfolio(resp.portfolio, state.selectedDate);
+      }
+    } catch (err) {
+      if (err.status === 401) {
+        alert("登录会话已过期，请重新输入密码登录。");
+        lockDashboard();
+        return;
+      }
+      alert(err.message || "删除失败，请稍后重试。");
+    }
+  }
+
   function lockDashboard() {
     stopLivePolling();
-    clearRememberedPassword();
+    clearSessionToken();
+    closeTradeModal();
+    state.authToken = null;
     state.data = null;
     state.liveMode = false;
     state.liveQuotes = null;
@@ -1515,7 +1895,7 @@
   // ==========================================================================
   // 9. 初始化与事件绑定
   // ==========================================================================
-  async function handleUnlock(password, remember, silentFail = false) {
+  async function handleUnlock(password, remember) {
     const errEl = $("login-error");
     const btn = $("login-submit-btn");
     const spinner = $("login-spinner");
@@ -1525,38 +1905,92 @@
     errEl.classList.add("hidden");
     btn.disabled = true;
     spinner.classList.remove("hidden");
-    btnText.textContent = "正在安全解密...";
+    btnText.textContent = "正在验证并连接云库...";
 
     try {
-      if (!state.encPayload) {
-        state.encPayload = await loadEncryptedBundle();
-      }
-      const decrypted = await decryptPortfolio(state.encPayload, password);
+      // 优先通过 Supabase 云端接口核验密码并拉取 PostgreSQL 最新实时数据
+      const resp = await callPortfolioApi("login", { password }, "");
+      state.authToken = resp.token;
+      state.backendMode = "supabase";
       if (remember) {
-        saveRememberedPassword(password);
+        saveSessionToken(resp.token);
       } else {
-        clearRememberedPassword();
+        clearSessionToken();
       }
-      mountDashboard(decrypted);
+      mountDashboard(resp.portfolio);
+      return;
     } catch (err) {
-      if (!silentFail) {
-        errEl.textContent = err.message || "验证失败，请重试。";
+      // 401 密码错误直接拦截，绝不降级
+      if (err && err.status === 401) {
+        errEl.textContent = err.message || "密码错误，请重新输入内部访问密码。";
         errEl.classList.remove("hidden");
         card.classList.remove("shake");
         void card.offsetWidth;
         card.classList.add("shake");
         $("password-input").select();
-      } else {
-        clearRememberedPassword();
+        return;
+      }
+
+      // 仅在网络断开/云端不可达时降级使用本地静态 AES-256-GCM 密文只读兜底
+      try {
+        if (!state.encPayload) {
+          state.encPayload = await loadEncryptedBundle();
+        }
+        const decrypted = await decryptPortfolio(state.encPayload, password);
+        state.authToken = null;
+        state.backendMode = "offline";
+        mountDashboard(decrypted);
+        return;
+      } catch (fallbackErr) {
+        errEl.textContent = fallbackErr.message || err.message || "连接云库失败，请稍后重试。";
+        errEl.classList.remove("hidden");
+        card.classList.remove("shake");
+        void card.offsetWidth;
+        card.classList.add("shake");
+        $("password-input").select();
       }
     } finally {
       btn.disabled = false;
       spinner.classList.add("hidden");
-      btnText.textContent = "验证并解密查看";
+      btnText.textContent = "验证并登录查看";
+    }
+  }
+
+  async function tryAutoLoginWithToken() {
+    const savedToken = loadSessionToken();
+    if (!savedToken) return false;
+
+    const btn = $("login-submit-btn");
+    const spinner = $("login-spinner");
+    const btnText = $("login-btn-text");
+    btn.disabled = true;
+    spinner.classList.remove("hidden");
+    btnText.textContent = "正在同步云端数据...";
+
+    try {
+      const resp = await callPortfolioApi("get_portfolio", {}, savedToken);
+      state.authToken = savedToken;
+      state.backendMode = "supabase";
+      mountDashboard(resp.portfolio);
+      return true;
+    } catch (err) {
+      if (err && err.status === 401) {
+        clearSessionToken();
+      }
+      return false;
+    } finally {
+      btn.disabled = false;
+      spinner.classList.add("hidden");
+      btnText.textContent = "验证并登录查看";
     }
   }
 
   async function init() {
+    // 清理旧版本地密码缓存，全面升级为服务端签名令牌
+    try {
+      localStorage.removeItem(LEGACY_SESSION_KEY);
+    } catch (_) {}
+
     // 恢复配色偏好（默认红涨绿跌）
     try {
       const savedScheme = localStorage.getItem(SCHEME_KEY);
@@ -1574,7 +2008,7 @@
       e.preventDefault();
       const pwd = $("password-input").value;
       const remember = $("remember-checkbox").checked;
-      handleUnlock(pwd, remember, false);
+      handleUnlock(pwd, remember);
     });
 
     // 绑定看板头部与交互控件
@@ -1584,6 +2018,43 @@
     });
     $("live-refresh-btn").addEventListener("click", () => refreshLiveQuotes({ silent: false }));
     $("live-exit-btn").addEventListener("click", exitLiveMode);
+
+    // 绑定在线交易录入与资金维护弹窗控件
+    $("open-trade-modal-btn").addEventListener("click", () => openTradeModal("day"));
+    $("close-trade-modal-btn").addEventListener("click", closeTradeModal);
+    $("btn-cancel-day").addEventListener("click", closeTradeModal);
+    $("btn-cancel-tr").addEventListener("click", closeTradeModal);
+    $("btn-close-sync").addEventListener("click", closeTradeModal);
+    $("trade-modal").addEventListener("click", (e) => {
+      if (e.target === $("trade-modal")) closeTradeModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !$("trade-modal").classList.contains("hidden")) {
+        closeTradeModal();
+      }
+    });
+    document.querySelectorAll("#modal-tabs .modal-tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchModalTab(btn.dataset.mtab));
+    });
+    $("edit-trade-date").addEventListener("change", (e) => {
+      if (e.target.value) loadDateIntoEditor(e.target.value, false);
+    });
+    $("btn-copy-prev-day").addEventListener("click", () => {
+      const dt = $("edit-trade-date").value || getCnTodayStr();
+      loadDateIntoEditor(dt, true);
+      showModalFeedback("已复制最近交易日持仓与现金，可直接修改变动项。", "success");
+    });
+    $("btn-fill-live-prices").addEventListener("click", fillLivePricesInEditor);
+    $("btn-add-holding-row").addEventListener("click", () => {
+      const row = createHoldingEditRow({});
+      $("edit-holdings-tbody").appendChild(row);
+      row.querySelector(".f-code").focus();
+      updateEditDayPreview();
+    });
+    $("edit-avail-cash").addEventListener("input", updateEditDayPreview);
+    $("edit-repo-cash").addEventListener("input", updateEditDayPreview);
+    $("btn-save-day").addEventListener("click", handleSaveDay);
+    $("btn-save-tr").addEventListener("click", handleSaveTransfer);
 
     $("snapshot-date-select").addEventListener("change", (e) => {
       state.selectedDate = e.target.value;
@@ -1630,23 +2101,10 @@
       Object.values(state.charts).forEach((ch) => ch && ch.resize());
     });
 
-    // 预加载密文元信息（仅更新时间，无任何敏感明文）
-    try {
-      state.encPayload = await loadEncryptedBundle();
-      $("enc-updated-hint").textContent = state.encPayload.updatedAt
-        ? `更新于 ${state.encPayload.updatedAt.slice(0, 16)}`
-        : "加密数据就绪";
+    $("enc-updated-hint").textContent = "Supabase 云端数据库就绪";
 
-      // 若 7 天免密有效则自动尝试本地解密进入
-      const savedPwd = loadRememberedPassword();
-      if (savedPwd) {
-        await handleUnlock(savedPwd, true, true);
-      }
-    } catch (err) {
-      $("enc-updated-hint").textContent = "数据加载异常";
-      $("login-error").textContent = err.message;
-      $("login-error").classList.remove("hidden");
-    }
+    // 若本机持有未过期的 7 天签名令牌，直接免密同步云库进入看板
+    await tryAutoLoginWithToken();
   }
 
   document.addEventListener("DOMContentLoaded", init);

@@ -14,6 +14,8 @@ import json
 import os
 import secrets
 import sys
+import urllib.error
+import urllib.request
 import warnings
 from collections import defaultdict
 from pathlib import Path
@@ -34,6 +36,8 @@ OUT_ENC_JS = PROJECT_ROOT / "data" / "portfolio.enc.js"
 KDF_ITERATIONS = 310000
 AAD_BYTES = b"portfolio-dashboard-v1"
 WEEKDAY_CN = ["一", "二", "三", "四", "五", "六", "日"]
+DEFAULT_SUPABASE_API_URL = "https://pcyrtwymupndbdrfuray.supabase.co/functions/v1/portfolio-api"
+DEFAULT_SUPABASE_PUBLISHABLE_KEY = "sb_publishable_Hx-2lD6o-_cwLdG4DOLOAw_m5-snSio"
 
 
 def load_env_file(env_path: Path) -> dict:
@@ -517,25 +521,51 @@ def encrypt_payload(payload: dict, password: str) -> dict:
     }
 
 
+def sync_snapshot_to_supabase(payload: dict, password: str, api_url: str, pub_key: str) -> dict:
+    """将完整解析的桌面 Excel 快照同步上传至 Supabase PostgreSQL 云数据库"""
+    req = urllib.request.Request(
+        api_url,
+        data=json.dumps({
+            "action": "import_full_snapshot",
+            "password": password,
+            "payload": payload,
+        }, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "apikey": pub_key,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"云数据库同步失败 (HTTP {e.code})：{detail}") from e
+
+
 def main():
-    parser = argparse.ArgumentParser(description="解析桌面股票 Portfolio Excel 并加密输出给静态网页")
+    parser = argparse.ArgumentParser(description="解析桌面股票 Portfolio Excel，同步至 Supabase 云库并生成离线加密兜底包")
     parser.add_argument("--excel", help="Excel 文件路径（默认读取 .env.publish）")
     parser.add_argument("--password", help="网页访问密码（默认读取 .env.publish）")
     parser.add_argument("--currency", help="币种符号，默认 ¥")
+    parser.add_argument("--skip-db", action="store_true", help="仅生成本地加密包，跳过同步 Supabase 数据库")
     args = parser.parse_args()
 
     cfg = load_env_file(ENV_FILE)
     excel_str = args.excel or cfg.get("EXCEL_PATH") or str(Path.home() / "Desktop" / "每日股票账户持股与现金余额记录表.xlsx")
     password = args.password or cfg.get("PORTFOLIO_PASSWORD") or os.environ.get("PORTFOLIO_PASSWORD", "")
     currency = args.currency or cfg.get("CURRENCY_SYMBOL") or "¥"
+    api_url = cfg.get("SUPABASE_API_URL") or DEFAULT_SUPABASE_API_URL
+    pub_key = cfg.get("SUPABASE_PUBLISHABLE_KEY") or DEFAULT_SUPABASE_PUBLISHABLE_KEY
 
     excel_path = Path(excel_str)
-    print(f"[1/3] 正在读取桌面 Excel：{excel_path}")
+    print(f"[1/4] 正在读取桌面 Excel：{excel_path}")
     payload = parse_excel_portfolio(excel_path, currency_symbol=currency)
 
     meta = payload["meta"]
     s = payload["summary"]
-    print(f"[2/3] 复算完成：截至 {meta['latestDate']}（共 {meta['tradingDays']} 个交易日）")
+    print(f"[2/4] 复算完成：截至 {meta['latestDate']}（共 {meta['tradingDays']} 个交易日）")
     print(f"      总资产: {currency}{s['totalAssets']:,.2f} | 持仓: {currency}{s['marketValue']:,.2f} ({s['positionRatio']*100:.1f}%) | 现金: {currency}{s['cashTotal']:,.2f}")
     print(f"      单位净值: {s['nav']:.4f} | 累计盈亏: {currency}{s['cumPnl']:+,.2f} ({s['cumReturn']*100:+.2f}%) | 最大回撤: {s['maxDrawdown']*100:.2f}%")
 
@@ -544,7 +574,7 @@ def main():
         for w in payload["dataWarnings"]:
             print(f"       ⚠ {w}")
 
-    print(f"[3/3] 正在使用 PBKDF2-SHA256 ({KDF_ITERATIONS:,}次) + AES-256-GCM 加密数据...")
+    print(f"[3/4] 正在生成离线兜底 AES-256-GCM 加密文件...")
     enc_obj = encrypt_payload(payload, password)
 
     OUT_ENC_JSON.parent.mkdir(parents=True, exist_ok=True)
@@ -552,8 +582,15 @@ def main():
     OUT_ENC_JSON.write_text(enc_json_text, encoding="utf-8")
     # 同步生成 JS 兜底文件（避免某些内网/离线静态预览场景的跨域限制，依然为纯密文）
     OUT_ENC_JS.write_text(f"window.__ENCRYPTED_PORTFOLIO__ = {enc_json_text};\n", encoding="utf-8")
+    print(f"      离线密文包已更新：{OUT_ENC_JSON} ({len(enc_json_text):,} 字节)")
 
-    print(f"完成！加密文件已写入：{OUT_ENC_JSON} ({len(enc_json_text):,} 字节，零明文泄露)")
+    if not args.skip_db:
+        print("[4/4] 正在全量同步至 Supabase PostgreSQL 云数据库...")
+        res = sync_snapshot_to_supabase(payload, password, api_url, pub_key)
+        db_meta = (res.get("portfolio") or {}).get("meta") or {}
+        print(f"      云数据库同步成功！已入库 {db_meta.get('tradingDays', meta['tradingDays'])} 个交易日（最新日期：{db_meta.get('latestDate', meta['latestDate'])}）")
+    else:
+        print("[4/4] 已按参数 --skip-db 跳过云数据库同步。")
 
 
 if __name__ == "__main__":

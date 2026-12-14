@@ -1,13 +1,13 @@
-name: 每日北京时间 16:20 自动收盘估值与加密归档
+name: 每日北京时间 16:20 自动收盘估值写入云数据库
 
 on:
   schedule:
-    # UTC 08:20 = 北京时间 16:20（周一至周五港股收盘后自动运行；节假日由脚本自动检测跳过）
+    # UTC 08:20 = 北京时间 16:20（周一至周五港股收盘后自动触发；休市日及当日已手工录入交易日由云端自动跳过保护）
     - cron: '20 8 * * 1-5'
   workflow_dispatch:
     inputs:
       force:
-        description: '强制刷新当日行情（覆盖当日自动记录）'
+        description: '强制刷新当日行情（覆盖当日自动收盘记录）'
         required: false
         default: 'false'
         type: choice
@@ -15,47 +15,57 @@ on:
           - 'false'
           - 'true'
 
-permissions:
-  contents: write
-
 jobs:
   daily-close:
     runs-on: ubuntu-latest
     steps:
-      - name: 检出仓库代码
-        uses: actions/checkout@v4
-
-      - name: 配置 Python 环境
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: 安装依赖
-        run: pip install cryptography openpyxl
-
-      - name: 拉取最新收盘价并 AES-256 加密归档
+      - name: 触发 Supabase 云端接口拉取收盘价并归档入库
         env:
           PORTFOLIO_PASSWORD: ${{ secrets.PORTFOLIO_PASSWORD }}
+          FORCE_RUN: ${{ github.event.inputs.force }}
+          SUPABASE_API_URL: https://pcyrtwymupndbdrfuray.supabase.co/functions/v1/portfolio-api
+          SUPABASE_PUBLISHABLE_KEY: sb_publishable_Hx-2lD6o-_cwLdG4DOLOAw_m5-snSio
         run: |
-          if [ -z "$PORTFOLIO_PASSWORD" ]; then
-            echo "::error::未配置仓库 Secret PORTFOLIO_PASSWORD，请前往 Settings -> Secrets and variables -> Actions 添加。"
-            exit 1
-          fi
-          if [ "${{ github.event.inputs.force }}" = "true" ]; then
-            python scripts/auto_daily_close.py --force
-          else
-            python scripts/auto_daily_close.py
-          fi
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
 
-      - name: 提交并推送更新（触发 GitHub Pages 自动刷新）
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/portfolio.enc.json data/portfolio.enc.js
-          if git diff --cached --quiet; then
-            echo "今日休市或无数据变化，无需提交。"
-          else
-            TODAY_CN=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')
-            git commit -m "chore(auto-close): update daily close portfolio (${TODAY_CN} CST)"
-            git push
-          fi
+          pwd = os.environ.get("PORTFOLIO_PASSWORD", "")
+          if not pwd:
+              print("::error::未配置仓库 Secret PORTFOLIO_PASSWORD，请前往 Settings -> Secrets and variables -> Actions 添加。")
+              sys.exit(1)
+
+          payload = {
+              "action": "auto_daily_close",
+              "password": pwd,
+              "force": os.environ.get("FORCE_RUN", "false").lower() == "true",
+          }
+          req = urllib.request.Request(
+              os.environ["SUPABASE_API_URL"],
+              data=json.dumps(payload).encode("utf-8"),
+              headers={
+                  "Content-Type": "application/json",
+                  "apikey": os.environ["SUPABASE_PUBLISHABLE_KEY"],
+              },
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  body = json.loads(resp.read().decode("utf-8"))
+                  print(json.dumps(body, ensure_ascii=False, indent=2))
+                  if body.get("skipped"):
+                      print(f"已智能跳过：{body.get('reason')}")
+                  else:
+                      s = body.get("summary", {})
+                      print(
+                          f"自动收盘入库成功！交易日={body.get('tradeDate')} | "
+                          f"总资产={s.get('totalAssets')} | 单位净值={s.get('nav')}"
+                      )
+          except urllib.error.HTTPError as e:
+              err_text = e.read().decode("utf-8", errors="replace")
+              print(f"::error::云端收盘归档失败 HTTP {e.code}: {err_text}")
+              sys.exit(1)
+          PY
