@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow" />
+  <title>股票投资组合 · 内部净值与持仓监控看板</title>
+  <link rel="stylesheet" href="./assets/styles.css" />
+  <!-- ECharts 5 主 CDN + 多源容灾加载，保障海内外与微信浏览器极速打开 -->
+  <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"
+          onerror="this.onerror=null;this.src='https://unpkg.com/echarts@5.5.1/dist/echarts.min.js';"></script>
+  <!-- 加密密文兜底脚本（纯密文，不含任何明文数据；在线访问优先实时 fetch portfolio.enc.json） -->
+  <script src="./data/portfolio.enc.js"></script>
+</head>
+<body>
+
+  <!-- ======================================================================
+       1. 内部访问密码验证锁屏门（PBKDF2 + AES-256-GCM 端到端本地解密）
+       ====================================================================== -->
+  <section id="login-gate" class="login-gate">
+    <div id="login-card" class="login-card">
+      <div class="login-brand">
+        <div class="login-logo" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </div>
+        <h1 class="login-title">内部投资组合净值看板</h1>
+        <p class="login-sub">仅供内部授权人员查阅每日持仓、现金余额与净值曲线</p>
+      </div>
+
+      <form id="login-form" autocomplete="off">
+        <div class="form-group">
+          <label class="form-label" for="password-input">内部访问密码</label>
+          <div class="pwd-input-wrap">
+            <input id="password-input" class="pwd-input" type="password"
+                   placeholder="请输入访问密码" required autofocus />
+            <button type="button" id="toggle-pwd-btn" class="pwd-toggle" title="显示/隐藏密码" aria-label="显示或隐藏密码">
+              <svg id="eye-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div class="login-options">
+          <label class="checkbox-label">
+            <input type="checkbox" id="remember-checkbox" checked />
+            <span>本机 7 天内免重复输入</span>
+          </label>
+          <span id="enc-updated-hint">正在检查数据...</span>
+        </div>
+
+        <div id="login-error" class="login-error hidden"></div>
+
+        <button type="submit" id="login-submit-btn" class="btn-login">
+          <span id="login-spinner" class="spinner hidden"></span>
+          <span id="login-btn-text">验证并解密查看</span>
+        </button>
+      </form>
+
+      <div class="login-footer">
+        <div class="security-badge">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+          </svg>
+          AES-256-GCM 静态端到端加密
+        </div>
+        <div>全部持仓与金额均在浏览器本地解密，仓库与网络传输零明文泄露</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================================================================
+       2. 主看板界面（验证通过后渲染）
+       ====================================================================== -->
+  <div id="dashboard-app" class="hidden">
+    <header class="top-header">
+      <div class="header-inner">
+        <div class="brand-area">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"></polyline>
+              <polyline points="16 7 22 7 22 13"></polyline>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">
+              <span id="hdr-account-name">个人股票账户</span>
+              <span class="meta-pill" id="hdr-date-badge">统计截至：-</span>
+            </div>
+            <div class="brand-meta">
+              <span id="hdr-broker-text"></span>
+              <span>份额净值法（剔除出入金干扰）</span>
+              <span id="hdr-trading-days">已记录 0 个交易日</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="header-actions">
+          <div class="date-picker-wrap" title="选择任意交易日回看当日持仓与资产快照">
+            <span>快照日期</span>
+            <select id="snapshot-date-select" class="date-select"></select>
+          </div>
+          <button type="button" id="color-scheme-btn" class="btn-ghost" title="切换涨跌配色习惯">
+            <span id="color-scheme-label">红涨绿跌</span>
+          </button>
+          <button type="button" id="logout-btn" class="btn-ghost btn-lock" title="立即锁定并清除本机登录态">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+              <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+            </svg>
+            <span>锁定退出</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-container">
+      <!-- 历史日期回放提示横幅 -->
+      <div id="replay-banner" class="replay-banner hidden">
+        <span id="replay-banner-text">当前正在回看历史快照</span>
+        <button type="button" id="back-latest-btn" class="btn-back-latest">返回最新交易日</button>
+      </div>
+
+      <!-- 风控与数据巡检提示区 -->
+      <div id="alerts-stack" class="alerts-stack hidden"></div>
+
+      <!-- 核心 KPI 指标区 -->
+      <div class="section-heading">
+        <h2 class="section-title" id="kpi-section-title">核心资产与绩效指标概览</h2>
+      </div>
+      <section class="kpi-grid" id="kpi-grid"></section>
+
+      <!-- 2×2 交互式可视化图表区 -->
+      <div class="section-heading">
+        <h2 class="section-title">净值趋势、资金结构与持仓分布分析</h2>
+      </div>
+      <section class="charts-grid">
+        <div class="chart-card">
+          <div class="chart-card-head">
+            <div>
+              <div class="chart-card-title">单位净值与动态回撤双联走势</div>
+              <div class="chart-card-sub">份额法净值（期初=1.0000）及水下回撤阴影</div>
+            </div>
+          </div>
+          <div id="chart-nav-dd" class="chart-box"></div>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-card-head">
+            <div>
+              <div class="chart-card-title">账户总资产 vs 累计净投入本金</div>
+              <div class="chart-card-sub">直观对比账户实盘规模与净投入成本线</div>
+            </div>
+          </div>
+          <div id="chart-assets-input" class="chart-box"></div>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-card-head">
+            <div>
+              <div class="chart-card-title">每日持股市值、现金余额与仓位节奏</div>
+              <div class="chart-card-sub">堆积柱状图叠加股票仓位占比折线</div>
+            </div>
+          </div>
+          <div id="chart-structure" class="chart-box"></div>
+        </div>
+
+        <div class="chart-card">
+          <div class="chart-card-head">
+            <div>
+              <div class="chart-card-title" id="pie-card-title">最新资产与持仓权重分布</div>
+              <div class="chart-card-sub">含账户现金及全部持仓构成</div>
+            </div>
+            <div class="seg-switch" id="pie-mode-switch">
+              <button type="button" class="seg-btn active" data-mode="symbol">按标的</button>
+              <button type="button" class="seg-btn" data-mode="sector">按板块</button>
+            </div>
+          </div>
+          <div id="chart-allocation" class="chart-box"></div>
+        </div>
+      </section>
+
+      <!-- 多标签数据明细面板 -->
+      <section class="panel-card">
+        <div class="tabs-bar">
+          <nav class="tabs-nav" id="tabs-nav">
+            <button type="button" class="tab-btn active" data-tab="holdings">持仓快照明细</button>
+            <button type="button" class="tab-btn" data-tab="ledger">每日资产台账</button>
+            <button type="button" class="tab-btn" data-tab="transfers">银证转账与分红</button>
+            <button type="button" class="tab-btn" data-tab="symbol">单标的逐日追踪</button>
+          </nav>
+          <div class="tab-tools" id="tab-tools"></div>
+        </div>
+
+        <!-- Tab 1: 持仓明细快照 -->
+        <div id="pane-holdings" class="tab-pane">
+          <div class="table-scroll" id="holdings-table-wrap"></div>
+        </div>
+
+        <!-- Tab 2: 每日资产台账 -->
+        <div id="pane-ledger" class="tab-pane hidden">
+          <div class="table-scroll" id="ledger-table-wrap"></div>
+        </div>
+
+        <!-- Tab 3: 银证转账与分红 -->
+        <div id="pane-transfers" class="tab-pane hidden">
+          <div id="transfer-stats" class="transfer-stats"></div>
+          <div class="table-scroll" id="transfers-table-wrap"></div>
+        </div>
+
+        <!-- Tab 4: 单标的逐日追踪 -->
+        <div id="pane-symbol" class="tab-pane hidden">
+          <div id="symbol-pills" class="symbol-pills"></div>
+          <div id="chart-symbol-track" class="symbol-chart-box"></div>
+          <div class="table-scroll" id="symbol-table-wrap"></div>
+        </div>
+      </section>
+
+      <footer class="page-footer">
+        <div id="footer-sync-info">数据由本地 Excel 加密构建并发布</div>
+        <div>内部专享只读看板 · 请勿向外部人员转发访问密码与页面截图</div>
+      </footer>
+    </main>
+  </div>
+
+  <script src="./assets/app.js"></script>
+</body>
+</html>

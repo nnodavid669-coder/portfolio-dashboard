@@ -1,0 +1,11 @@
+# 严禁将本地密码、明文 Excel 或明文 JSON 推送到 GitHub！
+.env.publish
+*.xlsx
+*.xls
+*.xlsm
+data/portfolio.plain.json
+data/*.plain.json
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
