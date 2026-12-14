@@ -840,6 +840,7 @@ html, body {
   border: 1px solid var(--slate-200);
   box-shadow: var(--shadow-sm);
   overflow: hidden;
+  margin-bottom: 24px;
 }
 
 .tabs-bar {

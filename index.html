@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
   <title>股票投资组合 · 内部净值与持仓监控看板</title>
-  <link rel="stylesheet" href="./assets/styles.css?v=20261214c" />
+  <link rel="stylesheet" href="./assets/styles.css?v=20261214d" />
   <!-- ECharts 5 主 CDN + 多源容灾加载，保障海内外与微信浏览器极速打开 -->
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"
           onerror="this.onerror=null;this.src='https://unpkg.com/echarts@5.5.1/dist/echarts.min.js';"></script>
@@ -158,6 +158,42 @@
       </div>
       <section class="kpi-grid" id="kpi-grid"></section>
 
+      <!-- 多标签数据明细面板（标的持仓快照明细置顶优先查看） -->
+      <section class="panel-card">
+        <div class="tabs-bar">
+          <nav class="tabs-nav" id="tabs-nav">
+            <button type="button" class="tab-btn active" data-tab="holdings">持仓快照明细</button>
+            <button type="button" class="tab-btn" data-tab="ledger">每日资产台账</button>
+            <button type="button" class="tab-btn" data-tab="transfers">银证转账与分红</button>
+            <button type="button" class="tab-btn" data-tab="symbol">单标的逐日追踪</button>
+          </nav>
+          <div class="tab-tools" id="tab-tools"></div>
+        </div>
+
+        <!-- Tab 1: 持仓明细快照 -->
+        <div id="pane-holdings" class="tab-pane">
+          <div class="table-scroll" id="holdings-table-wrap"></div>
+        </div>
+
+        <!-- Tab 2: 每日资产台账 -->
+        <div id="pane-ledger" class="tab-pane hidden">
+          <div class="table-scroll" id="ledger-table-wrap"></div>
+        </div>
+
+        <!-- Tab 3: 银证转账与分红 -->
+        <div id="pane-transfers" class="tab-pane hidden">
+          <div id="transfer-stats" class="transfer-stats"></div>
+          <div class="table-scroll" id="transfers-table-wrap"></div>
+        </div>
+
+        <!-- Tab 4: 单标的逐日追踪 -->
+        <div id="pane-symbol" class="tab-pane hidden">
+          <div id="symbol-pills" class="symbol-pills"></div>
+          <div id="chart-symbol-track" class="symbol-chart-box"></div>
+          <div class="table-scroll" id="symbol-table-wrap"></div>
+        </div>
+      </section>
+
       <!-- 2×2 交互式可视化图表区 -->
       <div class="section-heading">
         <h2 class="section-title">净值趋势、资金结构与持仓分布分析</h2>
@@ -205,42 +241,6 @@
             </div>
           </div>
           <div id="chart-allocation" class="chart-box"></div>
-        </div>
-      </section>
-
-      <!-- 多标签数据明细面板 -->
-      <section class="panel-card">
-        <div class="tabs-bar">
-          <nav class="tabs-nav" id="tabs-nav">
-            <button type="button" class="tab-btn active" data-tab="holdings">持仓快照明细</button>
-            <button type="button" class="tab-btn" data-tab="ledger">每日资产台账</button>
-            <button type="button" class="tab-btn" data-tab="transfers">银证转账与分红</button>
-            <button type="button" class="tab-btn" data-tab="symbol">单标的逐日追踪</button>
-          </nav>
-          <div class="tab-tools" id="tab-tools"></div>
-        </div>
-
-        <!-- Tab 1: 持仓明细快照 -->
-        <div id="pane-holdings" class="tab-pane">
-          <div class="table-scroll" id="holdings-table-wrap"></div>
-        </div>
-
-        <!-- Tab 2: 每日资产台账 -->
-        <div id="pane-ledger" class="tab-pane hidden">
-          <div class="table-scroll" id="ledger-table-wrap"></div>
-        </div>
-
-        <!-- Tab 3: 银证转账与分红 -->
-        <div id="pane-transfers" class="tab-pane hidden">
-          <div id="transfer-stats" class="transfer-stats"></div>
-          <div class="table-scroll" id="transfers-table-wrap"></div>
-        </div>
-
-        <!-- Tab 4: 单标的逐日追踪 -->
-        <div id="pane-symbol" class="tab-pane hidden">
-          <div id="symbol-pills" class="symbol-pills"></div>
-          <div id="chart-symbol-track" class="symbol-chart-box"></div>
-          <div class="table-scroll" id="symbol-table-wrap"></div>
         </div>
       </section>
 
@@ -402,6 +402,6 @@
     </div>
   </div>
 
-  <script src="./assets/app.js?v=20261214c"></script>
+  <script src="./assets/app.js?v=20261214d"></script>
 </body>
 </html>

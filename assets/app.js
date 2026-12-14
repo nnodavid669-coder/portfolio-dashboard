@@ -375,8 +375,21 @@
     const dep = trUpTo.filter((t) => t.type === "银证转入").reduce((s, t) => s + t.amount, 0);
     const wdr = trUpTo.filter((t) => t.type === "银证转出").reduce((s, t) => s + t.amount, 0);
 
+    // 预先建立前一交易日持仓查找表（用于精准计算单标的当日/今日盈亏金额）
+    const prevLedgerRow = idx > 0 ? ledger[idx - 1] : null;
+    const prevHoldingsList = prevLedgerRow && d.holdingsByDate ? (d.holdingsByDate[prevLedgerRow.date] || []) : [];
+    const findPrevHolding = (h) =>
+      prevHoldingsList.find((p) => p.code === h.code) ||
+      prevHoldingsList.find((p) => p.name && p.name === h.name) ||
+      null;
+
     // 若处于最新日且已启用「盘中实时估价」，按实时盘口价格即时重算持仓与净值
     if (isLatest && state.liveMode && state.liveQuotes && baseRow) {
+      // 判断行情是否属于新交易日（相对最新收盘日）
+      const qDates = Object.values(state.liveQuotes).map((q) => q.tradeDate).filter(Boolean);
+      const liveDate = qDates.length ? qDates.sort().slice(-1)[0] : snapDate;
+      const isNewTradingDay = liveDate > snapDate;
+
       let liveMv = 0;
       const liveHoldings = baseHoldings.map((h) => {
         const q = state.liveQuotes[h.code];
@@ -384,6 +397,19 @@
         const mv = Number((h.shares * livePx).toFixed(2));
         const pnl = Number((mv - h.costAmount).toFixed(2));
         const pnlPct = h.costAmount > 0 ? pnl / h.costAmount : 0;
+
+        // 单标的今日盈亏金额：
+        // - 若当前为新交易日（相对账本最新收盘日），按昨收基准（账本最新收盘价）精准计算，合计与顶部当日总盈亏一分不差；
+        // - 若当日已收盘入库，则优先按腾讯昨收价或前一日账本收盘价计算。
+        let refPrevPx = h.closePrice;
+        if (!isNewTradingDay) {
+          const prevH = findPrevHolding(h);
+          if (q && q.prevClose > 0) refPrevPx = q.prevClose;
+          else if (prevH && prevH.closePrice > 0) refPrevPx = prevH.closePrice;
+          else refPrevPx = h.costPrice;
+        }
+        const todayPnl = Number((h.shares * (livePx - refPrevPx)).toFixed(2));
+
         liveMv += mv;
         return {
           ...h,
@@ -391,7 +417,8 @@
           marketValue: mv,
           pnl,
           pnlPct,
-          liveChangePct: q ? q.changePct : 0,
+          todayPnl,
+          liveChangePct: q ? q.changePct : (refPrevPx > 0 ? (livePx - refPrevPx) / refPrevPx : 0),
           liveQuoteTime: q ? q.quoteTime : "",
         };
       });
@@ -403,11 +430,6 @@
         h.weight = liveTotal > 0 ? h.marketValue / liveTotal : 0;
       });
       liveHoldings.sort((a, b) => b.marketValue - a.marketValue);
-
-      // 判断行情是否属于新交易日（相对最新收盘日）
-      const qDates = Object.values(state.liveQuotes).map((q) => q.tradeDate).filter(Boolean);
-      const liveDate = qDates.length ? qDates.sort().slice(-1)[0] : snapDate;
-      const isNewTradingDay = liveDate > snapDate;
 
       const refRow = isNewTradingDay ? baseRow : (idx > 0 ? ledger[idx - 1] : null);
       const liveDayPnl = refRow
@@ -484,13 +506,21 @@
     const holdingPnl = baseHoldings.reduce((acc, h) => acc + (h.pnl || 0), 0);
     const holdingPnlPct = holdingCost > 0 ? holdingPnl / holdingCost : 0;
 
+    // 历史收盘快照模式下计算每只标的当日盈亏金额（相对前一日收盘价；新开仓则相对持仓成本价）
+    const enrichedHoldings = baseHoldings.map((h) => {
+      const prevH = findPrevHolding(h);
+      const refPx = prevH && prevH.closePrice > 0 ? prevH.closePrice : h.costPrice;
+      const todayPnl = Number((h.shares * (h.closePrice - refPx)).toFixed(2));
+      return { ...h, todayPnl };
+    });
+
     return {
       isLatest,
       isLive: false,
       snapDate,
       row: baseRow,
       slicedLedger,
-      holdings: baseHoldings,
+      holdings: enrichedHoldings,
       winRate,
       maxNav,
       minNav,
@@ -1036,6 +1066,7 @@
     const sumShares = list.reduce((s, h) => s + Number(h.shares || 0), 0);
     const sumCost = list.reduce((s, h) => s + Number(h.costAmount || 0), 0);
     const sumMv = list.reduce((s, h) => s + Number(h.marketValue || 0), 0);
+    const sumTodayPnl = list.reduce((s, h) => s + Number(h.todayPnl || 0), 0);
     const sumPnl = list.reduce((s, h) => s + Number(h.pnl || 0), 0);
     const sumPnlPct = sumCost > 0 ? sumPnl / sumCost : 0;
     const sumWeight = list.reduce((s, h) => s + Number(h.weight || 0), 0);
@@ -1054,6 +1085,7 @@
           <td class="num">${fmtInt(h.shares)}</td>
           <td class="num">${fmtPrice(h.costPrice)}</td>
           <td class="num"><strong>${fmtPrice(h.closePrice)}</strong>${liveTag}</td>
+          <td class="num"><span class="pnl-badge ${pillClass(h.todayPnl)}">${fmtMoney(h.todayPnl, true)}</span></td>
           <td class="num">${fmtMoney(h.costAmount)}</td>
           <td class="num"><strong>${fmtMoney(h.marketValue)}</strong></td>
           <td class="num"><span class="pnl-badge ${pillClass(h.pnl)}">${fmtMoney(h.pnl, true)}</span></td>
@@ -1076,12 +1108,13 @@
             <th class="center">代码</th>
             <th class="left">标的名称</th>
             <th class="center">所属板块</th>
-            <th>持股数量</th>
-            <th>持仓成本价</th>
+            <th>持股数</th>
+            <th>成本价</th>
             <th>${ctx.isLive ? "实时现价 / 涨跌" : "收盘价"}</th>
+            <th>${ctx.isLive ? "今日盈亏" : "当日盈亏"}</th>
             <th>持仓成本</th>
             <th>${ctx.isLive ? "实时市值" : "当日市值"}</th>
-            <th>浮动盈亏</th>
+            <th>累计浮盈</th>
             <th>盈亏比例</th>
             <th>占总资产</th>
             <th class="center">追踪</th>
@@ -1094,6 +1127,7 @@
             <td class="num">${fmtInt(sumShares)}</td>
             <td class="center">-</td>
             <td class="center">-</td>
+            <td class="num ${pnlClass(sumTodayPnl)}">${fmtMoney(sumTodayPnl, true)}</td>
             <td class="num">${fmtMoney(sumCost)}</td>
             <td class="num">${fmtMoney(sumMv)}</td>
             <td class="num ${pnlClass(sumPnl)}">${fmtMoney(sumPnl, true)}</td>
@@ -1414,10 +1448,10 @@
   }
 
   function exportHoldingsCsv(ctx) {
-    const header = ["日期", "代码", "标的名称", "所属板块", "持股数量", "成本价", "收盘价", "持仓成本", "当日市值", "浮动盈亏", "盈亏比例", "占总资产"];
+    const header = ["日期", "代码", "标的名称", "所属板块", "持股数量", "成本价", "收盘/现价", "今日/当日盈亏", "持仓成本", "市值", "累计浮盈", "盈亏比例", "占总资产"];
     const body = ctx.holdings.map((h) => [
       h.date, h.code, h.name, h.sector, h.shares, h.costPrice, h.closePrice,
-      h.costAmount, h.marketValue, h.pnl, (h.pnlPct * 100).toFixed(2) + "%", (h.weight * 100).toFixed(2) + "%",
+      h.todayPnl ?? 0, h.costAmount, h.marketValue, h.pnl, (h.pnlPct * 100).toFixed(2) + "%", (h.weight * 100).toFixed(2) + "%",
     ]);
     downloadCsv(`持仓明细_${ctx.snapDate}.csv`, [header, ...body]);
   }
