@@ -1,5 +1,6 @@
-# 严禁将本地密码、明文 Excel 或明文 JSON 推送到 GitHub！
+# 严禁将本地密码、明文 Excel、备份 Excel 或明文 JSON 推送到 GitHub！
 .env.publish
+backups/
 *.xlsx
 *.xls
 *.xlsm

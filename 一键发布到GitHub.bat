@@ -3,9 +3,15 @@ chcp 65001 >nul
 cd /d "%~dp0"
 
 echo ========================================================
-echo   股票组合网页看板 · 一键加密解析并发布至 GitHub Pages
+echo   股票组合网页看板 · 手工更新 Excel 一键加密发布至 GitHub
 echo ========================================================
 echo.
+
+git remote get-url origin >nul 2>&1
+if %errorlevel% equ 0 (
+    echo [0/4] 先同步云端最新提交，避免冲突...
+    git pull --rebase
+)
 
 python scripts\build_and_encrypt.py
 if %errorlevel% neq 0 (
@@ -20,14 +26,11 @@ echo [4/4] 正在推送加密数据至 GitHub...
 git remote get-url origin >nul 2>&1
 if %errorlevel% neq 0 (
     echo [提示] 尚未绑定 GitHub 远程仓库 (origin)，加密数据已更新到本地。
-    echo        请先在 GitHub 创建仓库并执行：
-    echo        git remote add origin https://github.com/你的用户名/仓库名.git
-    echo        git push -u origin main
     pause
     exit /b 0
 )
 
-git add data/portfolio.enc.json data/portfolio.enc.js index.html assets/ .nojekyll .gitignore README.md scripts/ .env.publish.example
+git add data/portfolio.enc.json data/portfolio.enc.js index.html assets/ .nojekyll .gitignore README.md scripts/ .github/ .env.publish.example
 git diff --cached --quiet
 if %errorlevel% equ 0 (
     echo [提示] 检测到数据与代码无变化，无需重复提交。
@@ -36,7 +39,7 @@ if %errorlevel% equ 0 (
 )
 
 for /f %%i in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH:mm"') do set NOW_TS=%%i
-git commit -m "chore: update encrypted portfolio data (%NOW_TS%)"
+git commit -m "chore(manual): update portfolio from desktop Excel (%NOW_TS%)"
 git push
 
 if %errorlevel% equ 0 (

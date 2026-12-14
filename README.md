@@ -1,19 +1,18 @@
 # 内部股票投资组合监控看板 (Portfolio Dashboard)
 
-本仓库用于通过 **GitHub Pages** 向内部人员安全展示每日股票账户持股、现金余额、单位净值与风控回撤看板。
+本仓库用于通过 **GitHub Pages** 向内部人员安全展示每日股票账户持股、现金余额、单位净值与盘中实时估价。
 
-## 安全机制
+## 核心特性
 
-- **零明文上云**：原始 Excel 文件与本地密码配置（`.env.publish`）均已被 `.gitignore` 严格屏蔽，绝不会提交至 Git 仓库。
-- **端到端静态加密**：`data/portfolio.enc.json` 在本地由 `PBKDF2-HMAC-SHA256`（310,000 次迭代）+ `AES-256-GCM` 认证加密生成。
-- **浏览器本地解密**：内部人员访问网页并输入正确密码后，浏览器使用原生 Web Crypto API 在本地完成解密渲染，密码永不上传至任何服务器。
+1. **端到端静态加密 + 密码登录**：原始 Excel 与本地密码（`.env.publish`）已被 `.gitignore` 严格屏蔽；上传到 GitHub 的仅有 `PBKDF2-SHA256 (310,000次) + AES-256-GCM` 加密密文，浏览器本地解密，零明文泄露。
+2. **网页盘中一键实时行情**：点击网页顶部「实时行情」按钮，浏览器直连腾讯财经 HTTPS 接口，毫秒级拉取当前持仓（港股 ETF/认购涡轮、A股、美股）实时盘口价并动态估算盘中总资产、盘中盈亏与实时单位净值。
+3. **每日北京时间 16:20 云端自动收盘归档**：内置 GitHub Actions 定时任务（`.github/workflows/daily-close.yml`，UTC 08:20 = 北京时间每个工作日 16:20），无人值守自动拉取最新收盘价、智能跳过周末及公众假期、沿用无交易日股数与现金复算当日净值并重新加密推送更新网页。
+4. **交易日手工更新 & 桌面 Excel 双向同步**：某日发生买卖调仓或银证转账时，先双击 `同步云端记录到桌面Excel.bat` 将云端前几日自动收盘记录补回桌面 Excel（自动备份原表），修改当日实际持仓与实盘现金后，双击 `一键发布到GitHub.bat` 覆盖同步即可。
 
-## 日常更新流程（10 秒完成）
+## GitHub 首次启用配置（仅需操作一次）
 
-1. 每日收盘照常更新桌面上的 `每日股票账户持股与现金余额记录表.xlsx` 并保存；
-2. 双击运行本目录下的 **`一键发布到GitHub.bat`**；
-3. 脚本自动复算校验、AES-256 加密并推送至 GitHub，约 30 秒后 GitHub Pages 自动刷新。
-
-## 修改访问密码
-
-打开本机 `.env.publish`（未上传至 Git），修改 `PORTFOLIO_PASSWORD=...` 后再次双击 **`一键发布到GitHub.bat`** 即可全局生效。
+1. 将本仓库推送至 GitHub；
+2. 开启 **GitHub Pages**：`Settings -> Pages -> Deploy from a branch -> main / (root)`；
+3. 开启 **每日 16:20 自动收盘**：`Settings -> Secrets and variables -> Actions -> New repository secret`，添加：
+   - Name：`PORTFOLIO_PASSWORD`
+   - Secret：您的内部访问密码（与本地 `.env.publish` 保持一致）。

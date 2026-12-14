@@ -101,6 +101,10 @@
         </div>
 
         <div class="header-actions">
+          <button type="button" id="live-quote-btn" class="btn-ghost btn-live" title="实时拉取当前持仓最新行情并计算盘中预估净值">
+            <span class="live-dot"></span>
+            <span id="live-quote-label">实时行情</span>
+          </button>
           <div class="date-picker-wrap" title="选择任意交易日回看当日持仓与资产快照">
             <span>快照日期</span>
             <select id="snapshot-date-select" class="date-select"></select>
@@ -120,6 +124,18 @@
     </header>
 
     <main class="main-container">
+      <!-- 盘中实时行情状态横幅 -->
+      <div id="live-banner" class="live-banner hidden">
+        <div class="live-banner-left">
+          <span class="live-dot pulse"></span>
+          <span id="live-banner-text">实时盘中估值已开启</span>
+        </div>
+        <div class="live-banner-actions">
+          <button type="button" id="live-refresh-btn" class="btn-live-action">刷新价格</button>
+          <button type="button" id="live-exit-btn" class="btn-live-exit">切回收盘视图</button>
+        </div>
+      </div>
+
       <!-- 历史日期回放提示横幅 -->
       <div id="replay-banner" class="replay-banner hidden">
         <span id="replay-banner-text">当前正在回看历史快照</span>

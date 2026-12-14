@@ -1,0 +1,61 @@
+name: 每日北京时间 16:20 自动收盘估值与加密归档
+
+on:
+  schedule:
+    # UTC 08:20 = 北京时间 16:20（周一至周五港股收盘后自动运行；节假日由脚本自动检测跳过）
+    - cron: '20 8 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '强制刷新当日行情（覆盖当日自动记录）'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: write
+
+jobs:
+  daily-close:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装依赖
+        run: pip install cryptography openpyxl
+
+      - name: 拉取最新收盘价并 AES-256 加密归档
+        env:
+          PORTFOLIO_PASSWORD: ${{ secrets.PORTFOLIO_PASSWORD }}
+        run: |
+          if [ -z "$PORTFOLIO_PASSWORD" ]; then
+            echo "::error::未配置仓库 Secret PORTFOLIO_PASSWORD，请前往 Settings -> Secrets and variables -> Actions 添加。"
+            exit 1
+          fi
+          if [ "${{ github.event.inputs.force }}" = "true" ]; then
+            python scripts/auto_daily_close.py --force
+          else
+            python scripts/auto_daily_close.py
+          fi
+
+      - name: 提交并推送更新（触发 GitHub Pages 自动刷新）
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/portfolio.enc.json data/portfolio.enc.js
+          if git diff --cached --quiet; then
+            echo "今日休市或无数据变化，无需提交。"
+          else
+            TODAY_CN=$(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')
+            git commit -m "chore(auto-close): update daily close portfolio (${TODAY_CN} CST)"
+            git push
+          fi

@@ -18,6 +18,9 @@
     ledgerDesc: true,
     selectedSymbol: null,
     greenUp: false,          // 默认红涨绿跌（false）
+    liveMode: false,         // 是否处于盘中实时估价视图
+    liveQuotes: null,        // { code: { price, prevClose, changePct, tradeDate, quoteTime } }
+    liveUpdatedAt: "",
     charts: {},
   };
 
@@ -227,7 +230,89 @@
   }
 
   // ==========================================================================
-  // 3. 按当前选择的「快照日期」实时截取切片指标（支持历史任意交易日回放）
+  // 2.5 浏览器端零跨域实时行情拉取（直连腾讯财经 HTTPS，支持港股/A股/美股）
+  // ==========================================================================
+  function toTencentSymbol(code) {
+    const c = String(code || "").trim().toUpperCase();
+    if (/^[A-Z][A-Z0-9.\-]*$/.test(c)) return `us${c}`;
+    const digits = c.replace(/\D/g, "");
+    if (!digits) return c;
+    if (digits.length <= 5) return `r_hk${digits.padStart(5, "0")}`;
+    if (digits.length === 6) {
+      if ("659".includes(digits[0])) return `sh${digits}`;
+      if ("0312".includes(digits[0])) return `sz${digits}`;
+      return `bj${digits}`;
+    }
+    return c;
+  }
+
+  function parseDateFromQuoteTime(s) {
+    const m = String(s || "").match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+    if (!m) return "";
+    return `${m[1]}-${m[2].padStart(2, "0")}-${m[3].padStart(2, "0")}`;
+  }
+
+  function fetchLiveQuotesBrowser(codes) {
+    return new Promise((resolve, reject) => {
+      const uniq = [...new Set(codes.filter(Boolean))];
+      if (!uniq.length) {
+        resolve({});
+        return;
+      }
+      const symMap = {};
+      uniq.forEach((c) => {
+        symMap[toTencentSymbol(c)] = c;
+      });
+      const script = document.createElement("script");
+      script.charset = "gbk";
+      script.src = `https://qt.gtimg.cn/q=${Object.keys(symMap).join(",")}&_t=${Date.now()}`;
+      const timer = setTimeout(() => {
+        script.remove();
+        reject(new Error("实时行情请求超时，请稍后重试"));
+      }, 9000);
+
+      script.onload = () => {
+        clearTimeout(timer);
+        const out = {};
+        for (const [sym, origCode] of Object.entries(symMap)) {
+          const raw = window[`v_${sym}`];
+          if (!raw) continue;
+          const parts = String(raw).split("~");
+          if (parts.length < 35) continue;
+          const price = Number(parts[3]);
+          const prevClose = Number(parts[4] || 0);
+          const changePct = parts[32] !== "" ? Number(parts[32]) / 100 : (prevClose > 0 ? (price - prevClose) / prevClose : 0);
+          if (!Number.isFinite(price) || price <= 0) continue;
+          const quoteTime = (parts[30] || "").trim();
+          out[origCode] = {
+            code: origCode,
+            price,
+            prevClose,
+            changePct,
+            quoteTime,
+            tradeDate: parseDateFromQuoteTime(quoteTime),
+          };
+        }
+        script.remove();
+        if (!Object.keys(out).length) {
+          reject(new Error("未获取到有效实时行情报价"));
+          return;
+        }
+        resolve(out);
+      };
+
+      script.onerror = () => {
+        clearTimeout(timer);
+        script.remove();
+        reject(new Error("实时行情接口连接失败，请检查网络环境"));
+      };
+
+      document.head.appendChild(script);
+    });
+  }
+
+  // ==========================================================================
+  // 3. 按当前选择的「快照日期」实时截取切片指标（支持历史任意交易日回放 + 盘中实时估价）
   // ==========================================================================
   function getSnapshotContext() {
     const d = state.data;
@@ -237,33 +322,128 @@
     if (idx < 0) idx = ledger.length - 1;
 
     const slicedLedger = idx >= 0 ? ledger.slice(0, idx + 1) : [];
-    const row = idx >= 0 ? ledger[idx] : null;
-    const snapDate = row ? row.date : d.meta.latestDate;
-    const holdings = (d.holdingsByDate && d.holdingsByDate[snapDate]) || [];
-
-    const winDays = slicedLedger.filter((r) => r.dayPnl > 0).length;
-    const winRate = slicedLedger.length ? winDays / slicedLedger.length : 0;
-    const maxNav = slicedLedger.length ? Math.max(...slicedLedger.map((r) => r.nav)) : 1;
-    const minNav = slicedLedger.length ? Math.min(...slicedLedger.map((r) => r.nav)) : 1;
-    const maxDD = slicedLedger.length ? Math.min(...slicedLedger.map((r) => r.drawdown)) : 0;
-
-    const holdingCost = holdings.reduce((acc, h) => acc + (h.costAmount || 0), 0);
-    const holdingPnl = holdings.reduce((acc, h) => acc + (h.pnl || 0), 0);
-    const holdingPnlPct = holdingCost > 0 ? holdingPnl / holdingCost : 0;
+    const baseRow = idx >= 0 ? ledger[idx] : null;
+    const snapDate = baseRow ? baseRow.date : d.meta.latestDate;
+    const baseHoldings = (d.holdingsByDate && d.holdingsByDate[snapDate]) || [];
+    const isLatest = snapDate === d.meta.latestDate;
 
     // 截至快照日期的累计转入/转出
     const trUpTo = (d.transfers || []).filter((t) => t.date <= snapDate);
     const dep = trUpTo.filter((t) => t.type === "银证转入").reduce((s, t) => s + t.amount, 0);
     const wdr = trUpTo.filter((t) => t.type === "银证转出").reduce((s, t) => s + t.amount, 0);
 
-    const isLatest = snapDate === d.meta.latestDate;
+    // 若处于最新日且已启用「盘中实时估价」，按实时盘口价格即时重算持仓与净值
+    if (isLatest && state.liveMode && state.liveQuotes && baseRow) {
+      let liveMv = 0;
+      const liveHoldings = baseHoldings.map((h) => {
+        const q = state.liveQuotes[h.code];
+        const livePx = q ? q.price : h.closePrice;
+        const mv = Number((h.shares * livePx).toFixed(2));
+        const pnl = Number((mv - h.costAmount).toFixed(2));
+        const pnlPct = h.costAmount > 0 ? pnl / h.costAmount : 0;
+        liveMv += mv;
+        return {
+          ...h,
+          closePrice: livePx,
+          marketValue: mv,
+          pnl,
+          pnlPct,
+          liveChangePct: q ? q.changePct : 0,
+          liveQuoteTime: q ? q.quoteTime : "",
+        };
+      });
+      liveMv = Number(liveMv.toFixed(2));
+      const liveTotal = Number((liveMv + baseRow.cashTotal).toFixed(2));
+      const livePosRatio = liveTotal > 0 ? liveMv / liveTotal : 0;
+
+      liveHoldings.forEach((h) => {
+        h.weight = liveTotal > 0 ? h.marketValue / liveTotal : 0;
+      });
+      liveHoldings.sort((a, b) => b.marketValue - a.marketValue);
+
+      // 判断行情是否属于新交易日（相对最新收盘日）
+      const qDates = Object.values(state.liveQuotes).map((q) => q.tradeDate).filter(Boolean);
+      const liveDate = qDates.length ? qDates.sort().slice(-1)[0] : snapDate;
+      const isNewTradingDay = liveDate > snapDate;
+
+      const refRow = isNewTradingDay ? baseRow : (idx > 0 ? ledger[idx - 1] : null);
+      const liveDayPnl = refRow
+        ? Number((liveTotal - refRow.totalAssets - (isNewTradingDay ? 0 : baseRow.transferNet)).toFixed(2))
+        : Number((liveTotal - baseRow.cumNetInput).toFixed(2));
+      const liveDayRet = refRow && refRow.totalAssets > 0
+        ? liveDayPnl / refRow.totalAssets
+        : (baseRow.cumNetInput > 0 ? liveDayPnl / baseRow.cumNetInput : 0);
+
+      const liveNav = refRow
+        ? Number((refRow.nav * (1 + liveDayRet)).toFixed(6))
+        : (baseRow.cumNetInput > 0 ? liveTotal / baseRow.cumNetInput : 1);
+
+      const liveCumPnl = Number((liveTotal - baseRow.cumNetInput).toFixed(2));
+      const liveCumRet = liveNav - 1;
+
+      const histMaxNav = slicedLedger.length ? Math.max(...slicedLedger.map((r) => r.nav)) : 1;
+      const maxNav = Math.max(histMaxNav, liveNav);
+      const minNav = Math.min(...slicedLedger.map((r) => r.nav), liveNav);
+      const liveDD = maxNav > 0 ? liveNav / maxNav - 1 : 0;
+
+      const liveRow = {
+        ...baseRow,
+        date: liveDate,
+        marketValue: liveMv,
+        totalAssets: liveTotal,
+        positionRatio: livePosRatio,
+        dayPnl: liveDayPnl,
+        dayReturn: liveDayRet,
+        cumPnl: liveCumPnl,
+        cumReturn: liveCumRet,
+        nav: liveNav,
+        drawdown: liveDD,
+      };
+
+      const virtualLedger = isNewTradingDay
+        ? [...slicedLedger, liveRow]
+        : [...slicedLedger.slice(0, -1), liveRow];
+      const winDays = virtualLedger.filter((r) => r.dayPnl > 0).length;
+      const maxDD = Math.min(...virtualLedger.map((r) => r.drawdown));
+      const holdingCost = liveHoldings.reduce((acc, h) => acc + (h.costAmount || 0), 0);
+      const holdingPnl = liveHoldings.reduce((acc, h) => acc + (h.pnl || 0), 0);
+
+      return {
+        isLatest: true,
+        isLive: true,
+        snapDate: liveDate,
+        row: liveRow,
+        slicedLedger: virtualLedger,
+        holdings: liveHoldings,
+        winRate: virtualLedger.length ? winDays / virtualLedger.length : 0,
+        maxNav,
+        minNav,
+        maxDD,
+        holdingCost,
+        holdingPnl,
+        holdingPnlPct: holdingCost > 0 ? holdingPnl / holdingCost : 0,
+        totalDeposit: dep,
+        totalWithdraw: wdr,
+      };
+    }
+
+    const winDays = slicedLedger.length ? slicedLedger.filter((r) => r.dayPnl > 0).length : 0;
+    const winRate = slicedLedger.length ? winDays / slicedLedger.length : 0;
+    const maxNav = slicedLedger.length ? Math.max(...slicedLedger.map((r) => r.nav)) : 1;
+    const minNav = slicedLedger.length ? Math.min(...slicedLedger.map((r) => r.nav)) : 1;
+    const maxDD = slicedLedger.length ? Math.min(...slicedLedger.map((r) => r.drawdown)) : 0;
+
+    const holdingCost = baseHoldings.reduce((acc, h) => acc + (h.costAmount || 0), 0);
+    const holdingPnl = baseHoldings.reduce((acc, h) => acc + (h.pnl || 0), 0);
+    const holdingPnlPct = holdingCost > 0 ? holdingPnl / holdingCost : 0;
 
     return {
       isLatest,
+      isLive: false,
       snapDate,
-      row,
+      row: baseRow,
       slicedLedger,
-      holdings,
+      holdings: baseHoldings,
       winRate,
       maxNav,
       minNav,
@@ -297,6 +477,24 @@
   }
 
   function renderAlerts(ctx) {
+    // 盘中实时行情横幅
+    const liveBanner = $("live-banner");
+    const liveBtn = $("live-quote-btn");
+    if (ctx.isLive && ctx.row) {
+      liveBtn.classList.add("active");
+      $("live-quote-label").textContent = "实时估值中";
+      liveBanner.classList.remove("hidden");
+      const qTimes = Object.values(state.liveQuotes || {}).map((q) => q.quoteTime).filter(Boolean).sort();
+      const latestQt = qTimes.length ? qTimes[qTimes.length - 1] : state.liveUpdatedAt;
+      $("live-banner-text").innerHTML =
+        `盘中实时估值已开启（最新行情：${escapeHtml(latestQt)}） · 实时总资产 <strong class="num">${fmtMoney(ctx.row.totalAssets)}</strong>` +
+        `（较上日收盘 <strong class="num ${pnlClass(ctx.row.dayPnl)}">${fmtMoney(ctx.row.dayPnl, true)} / ${fmtPct(ctx.row.dayReturn, 2, true)}</strong>，每日 16:20 自动归档官方收盘）`;
+    } else {
+      liveBtn.classList.remove("active");
+      $("live-quote-label").textContent = "实时行情";
+      liveBanner.classList.add("hidden");
+    }
+
     // 历史回放横幅（仅在切换查看历史交易日快照时提示）
     const replayBanner = $("replay-banner");
     if (!ctx.isLatest) {
@@ -320,9 +518,11 @@
       dayReturn: 0, cumPnl: 0, cumReturn: 0, nav: 1, drawdown: 0,
     };
 
-    $("kpi-section-title").textContent = ctx.isLatest
-      ? `核心资产与绩效指标概览（截至 ${ctx.snapDate}）`
-      : `历史快照指标回放（${ctx.snapDate}）`;
+    $("kpi-section-title").textContent = ctx.isLive
+      ? `核心资产与绩效指标概览（盘中实时预估 · ${ctx.snapDate}）`
+      : ctx.isLatest
+        ? `核心资产与绩效指标概览（截至 ${ctx.snapDate} 收盘）`
+        : `历史快照指标回放（${ctx.snapDate}）`;
 
     const maxDDRow = ctx.slicedLedger.length
       ? ctx.slicedLedger.reduce((minR, curR) => (curR.drawdown < minR.drawdown ? curR : minR), ctx.slicedLedger[0])
@@ -784,6 +984,9 @@
     const rowsHtml = list
       .map((h) => {
         const barW = Math.min(100, Math.round(h.weight * 100));
+        const liveTag = ctx.isLive && h.liveChangePct !== undefined
+          ? `<span class="live-chg-tag num ${pnlClass(h.liveChangePct)}">${fmtPct(h.liveChangePct, 2, true)}</span>`
+          : "";
         return `
         <tr class="clickable" data-symbol="${escapeHtml(h.name)}" title="点击查看该标的逐日持仓与价格走势">
           <td class="center"><span class="code-chip">${escapeHtml(h.code)}</span></td>
@@ -791,7 +994,7 @@
           <td class="center"><span class="sector-chip">${escapeHtml(h.sector)}</span></td>
           <td class="num">${fmtInt(h.shares)}</td>
           <td class="num">${fmtPrice(h.costPrice)}</td>
-          <td class="num"><strong>${fmtPrice(h.closePrice)}</strong></td>
+          <td class="num"><strong>${fmtPrice(h.closePrice)}</strong>${liveTag}</td>
           <td class="num">${fmtMoney(h.costAmount)}</td>
           <td class="num"><strong>${fmtMoney(h.marketValue)}</strong></td>
           <td class="num"><span class="pnl-badge ${pillClass(h.pnl)}">${fmtMoney(h.pnl, true)}</span></td>
@@ -816,9 +1019,9 @@
             <th class="center">所属板块</th>
             <th>持股数量</th>
             <th>持仓成本价</th>
-            <th>收盘价</th>
+            <th>${ctx.isLive ? "实时现价 / 涨跌" : "收盘价"}</th>
             <th>持仓成本</th>
-            <th>当日市值</th>
+            <th>${ctx.isLive ? "实时市值" : "当日市值"}</th>
             <th>浮动盈亏</th>
             <th>盈亏比例</th>
             <th>占总资产</th>
@@ -1212,9 +1415,44 @@
     }, 60);
   }
 
+  async function refreshLiveQuotes() {
+    if (!state.data) return;
+    const latestDate = state.data.meta.latestDate;
+    const latestHoldings = (state.data.holdingsByDate && state.data.holdingsByDate[latestDate]) || [];
+    if (!latestHoldings.length) return;
+
+    const btn = $("live-quote-btn");
+    const lbl = $("live-quote-label");
+    btn.disabled = true;
+    lbl.textContent = "拉取行情中...";
+
+    try {
+      const codes = latestHoldings.map((h) => h.code);
+      const quotes = await fetchLiveQuotesBrowser(codes);
+      state.selectedDate = latestDate;
+      $("snapshot-date-select").value = latestDate;
+      state.liveQuotes = quotes;
+      state.liveMode = true;
+      state.liveUpdatedAt = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+      refreshSnapshotViews();
+    } catch (err) {
+      alert(err.message || "获取实时行情失败，请稍后重试");
+      lbl.textContent = state.liveMode ? "实时估值中" : "实时行情";
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function exitLiveMode() {
+    state.liveMode = false;
+    refreshSnapshotViews();
+  }
+
   function lockDashboard() {
     clearRememberedPassword();
     state.data = null;
+    state.liveMode = false;
+    state.liveQuotes = null;
     $("dashboard-app").classList.add("hidden");
     $("login-gate").classList.remove("hidden");
     $("password-input").value = "";
@@ -1302,8 +1540,21 @@
     });
 
     // 绑定看板头部与交互控件
+    $("live-quote-btn").addEventListener("click", () => {
+      if (state.liveMode) {
+        refreshLiveQuotes();
+      } else {
+        refreshLiveQuotes();
+      }
+    });
+    $("live-refresh-btn").addEventListener("click", refreshLiveQuotes);
+    $("live-exit-btn").addEventListener("click", exitLiveMode);
+
     $("snapshot-date-select").addEventListener("change", (e) => {
       state.selectedDate = e.target.value;
+      if (state.selectedDate !== state.data.meta.latestDate) {
+        state.liveMode = false;
+      }
       refreshSnapshotViews();
     });
 
