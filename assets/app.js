@@ -21,6 +21,7 @@
     liveMode: false,         // 是否处于盘中实时估价视图
     liveQuotes: null,        // { code: { price, prevClose, changePct, tradeDate, quoteTime } }
     liveUpdatedAt: "",
+    liveTimer: null,         // 每 30 秒静默自动刷新定时器
     charts: {},
   };
 
@@ -487,7 +488,7 @@
       const qTimes = Object.values(state.liveQuotes || {}).map((q) => q.quoteTime).filter(Boolean).sort();
       const latestQt = qTimes.length ? qTimes[qTimes.length - 1] : state.liveUpdatedAt;
       $("live-banner-text").innerHTML =
-        `盘中实时估值已开启（最新行情：${escapeHtml(latestQt)}） · 实时总资产 <strong class="num">${fmtMoney(ctx.row.totalAssets)}</strong>` +
+        `已自动开启实时估值（行情：${escapeHtml(latestQt)}，每30秒自动刷新） · 实时总资产 <strong class="num">${fmtMoney(ctx.row.totalAssets)}</strong>` +
         `（较上日收盘 <strong class="num ${pnlClass(ctx.row.dayPnl)}">${fmtMoney(ctx.row.dayPnl, true)} / ${fmtPct(ctx.row.dayReturn, 2, true)}</strong>，每日 16:20 自动归档官方收盘）`;
     } else {
       liveBtn.classList.remove("active");
@@ -629,8 +630,12 @@
 
   function renderMainCharts(ctx) {
     if (typeof window.echarts === "undefined") return;
-    const ledger = state.data.dailyLedger || [];
-    const dates = ledger.map((r) => r.date.slice(5)); // MM-DD
+    const ledger = (ctx && ctx.isLive && ctx.slicedLedger && ctx.slicedLedger.length)
+      ? ctx.slicedLedger
+      : (state.data.dailyLedger || []);
+    const dates = ledger.map((r, idx) =>
+      ctx && ctx.isLive && idx === ledger.length - 1 ? `${r.date.slice(5)}(实)` : r.date.slice(5)
+    );
     const fullDates = ledger.map((r) => r.date);
     const sem = getSemanticColors();
 
@@ -1387,9 +1392,25 @@
     const ctx = getSnapshotContext();
     renderAlerts(ctx);
     renderKpis(ctx);
-    renderAllocationChart(ctx);
+    renderMainCharts(ctx);
     renderHoldingsTable(ctx);
     renderTabTools(ctx);
+  }
+
+  function stopLivePolling() {
+    if (state.liveTimer) {
+      clearInterval(state.liveTimer);
+      state.liveTimer = null;
+    }
+  }
+
+  function startLivePolling() {
+    stopLivePolling();
+    state.liveTimer = setInterval(() => {
+      if (state.data && state.liveMode && !document.hidden) {
+        refreshLiveQuotes({ silent: true });
+      }
+    }, 30000);
   }
 
   function mountDashboard(decryptedData) {
@@ -1413,9 +1434,14 @@
     setTimeout(() => {
       Object.values(state.charts).forEach((ch) => ch && ch.resize());
     }, 60);
+
+    // 进入看板后自动拉取最新实时行情（无需手动点击），并开启 30 秒静默自动刷新
+    refreshLiveQuotes({ silent: true });
+    startLivePolling();
   }
 
-  async function refreshLiveQuotes() {
+  async function refreshLiveQuotes(options = {}) {
+    const { silent = false } = options;
     if (!state.data) return;
     const latestDate = state.data.meta.latestDate;
     const latestHoldings = (state.data.holdingsByDate && state.data.holdingsByDate[latestDate]) || [];
@@ -1423,20 +1449,26 @@
 
     const btn = $("live-quote-btn");
     const lbl = $("live-quote-label");
-    btn.disabled = true;
-    lbl.textContent = "拉取行情中...";
+    if (!silent) {
+      btn.disabled = true;
+      lbl.textContent = "拉取行情中...";
+    }
 
     try {
       const codes = latestHoldings.map((h) => h.code);
       const quotes = await fetchLiveQuotesBrowser(codes);
-      state.selectedDate = latestDate;
-      $("snapshot-date-select").value = latestDate;
-      state.liveQuotes = quotes;
-      state.liveMode = true;
-      state.liveUpdatedAt = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-      refreshSnapshotViews();
+      // 仅当用户仍停留在最新日期视图（未切去回看历史）时应用实时数据
+      if (state.selectedDate === latestDate) {
+        $("snapshot-date-select").value = latestDate;
+        state.liveQuotes = quotes;
+        state.liveMode = true;
+        state.liveUpdatedAt = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+        refreshSnapshotViews();
+      }
     } catch (err) {
-      alert(err.message || "获取实时行情失败，请稍后重试");
+      if (!silent) {
+        alert(err.message || "获取实时行情失败，请稍后重试");
+      }
       lbl.textContent = state.liveMode ? "实时估值中" : "实时行情";
     } finally {
       btn.disabled = false;
@@ -1444,11 +1476,13 @@
   }
 
   function exitLiveMode() {
+    stopLivePolling();
     state.liveMode = false;
     refreshSnapshotViews();
   }
 
   function lockDashboard() {
+    stopLivePolling();
     clearRememberedPassword();
     state.data = null;
     state.liveMode = false;
@@ -1541,19 +1575,19 @@
 
     // 绑定看板头部与交互控件
     $("live-quote-btn").addEventListener("click", () => {
-      if (state.liveMode) {
-        refreshLiveQuotes();
-      } else {
-        refreshLiveQuotes();
-      }
+      refreshLiveQuotes({ silent: false });
+      startLivePolling();
     });
-    $("live-refresh-btn").addEventListener("click", refreshLiveQuotes);
+    $("live-refresh-btn").addEventListener("click", () => refreshLiveQuotes({ silent: false }));
     $("live-exit-btn").addEventListener("click", exitLiveMode);
 
     $("snapshot-date-select").addEventListener("change", (e) => {
       state.selectedDate = e.target.value;
       if (state.selectedDate !== state.data.meta.latestDate) {
         state.liveMode = false;
+      } else if (state.liveQuotes) {
+        state.liveMode = true;
+        startLivePolling();
       }
       refreshSnapshotViews();
     });
@@ -1561,6 +1595,10 @@
     $("back-latest-btn").addEventListener("click", () => {
       state.selectedDate = state.data.meta.latestDate;
       $("snapshot-date-select").value = state.selectedDate;
+      if (state.liveQuotes) {
+        state.liveMode = true;
+        startLivePolling();
+      }
       refreshSnapshotViews();
     });
 
