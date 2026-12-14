@@ -387,9 +387,13 @@
       const minNav = Math.min(...slicedLedger.map((r) => r.nav), liveNav);
       const liveDD = maxNav > 0 ? liveNav / maxNav - 1 : 0;
 
+      const weekdayMap = ["日", "一", "二", "三", "四", "五", "六"];
+      const liveWeekday = weekdayMap[new Date(`${liveDate}T12:00:00+08:00`).getDay()] || baseRow.weekday;
+
       const liveRow = {
         ...baseRow,
         date: liveDate,
+        weekday: liveWeekday,
         marketValue: liveMv,
         totalAssets: liveTotal,
         positionRatio: livePosRatio,
@@ -670,7 +674,7 @@
           type: "category",
           data: dates,
           axisLine: { lineStyle: { color: "#cbd5e1" } },
-          axisLabel: { color: "#64748b", fontSize: 11 },
+          axisLabel: { color: "#64748b", fontSize: 11, showMaxLabel: true },
         },
         yAxis: [
           {
@@ -751,7 +755,7 @@
           type: "category",
           data: dates,
           axisLine: { lineStyle: { color: "#cbd5e1" } },
-          axisLabel: { color: "#64748b", fontSize: 11 },
+          axisLabel: { color: "#64748b", fontSize: 11, showMaxLabel: true },
         },
         yAxis: {
           type: "value",
@@ -823,7 +827,7 @@
           type: "category",
           data: dates,
           axisLine: { lineStyle: { color: "#cbd5e1" } },
-          axisLabel: { color: "#64748b", fontSize: 11 },
+          axisLabel: { color: "#64748b", fontSize: 11, showMaxLabel: true },
         },
         yAxis: [
           {
@@ -1239,7 +1243,7 @@
           type: "category",
           data: hist.map((h) => h.date.slice(5)),
           axisLine: { lineStyle: { color: "#cbd5e1" } },
-          axisLabel: { color: "#64748b", fontSize: 11 },
+          axisLabel: { color: "#64748b", fontSize: 11, showMaxLabel: true },
         },
         yAxis: [
           {
