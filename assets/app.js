@@ -1501,11 +1501,80 @@
     }
   }
 
+  async function syncFromCloudAndRefreshQuotes(options = {}) {
+    const { silent = false } = options;
+    if (!state.data) return;
+
+    const refreshBtn = $("live-refresh-btn");
+    const liveBtn = $("live-quote-btn");
+    const lbl = $("live-quote-label");
+    const prevRefreshText = refreshBtn ? refreshBtn.textContent : "刷新数据与行情";
+
+    if (!silent) {
+      if (refreshBtn) {
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = "同步中...";
+      }
+      if (liveBtn) liveBtn.disabled = true;
+      if (lbl) lbl.textContent = "同步中...";
+    }
+
+    try {
+      // 1. 先同步云端最新台账与持仓（确保 16:20 自动收盘或他人刚录入的交易立即生效）
+      if (state.backendMode === "supabase" && state.authToken) {
+        const wasOnLatest = state.selectedDate === state.data.meta.latestDate;
+        const resp = await callPortfolioApi("get_portfolio");
+        if (resp && resp.portfolio) {
+          state.data = resp.portfolio;
+          if (wasOnLatest || !state.selectedDate) {
+            state.selectedDate = resp.portfolio.meta.latestDate;
+          }
+          renderHeader();
+          renderLedgerTable();
+          renderTransfersTable();
+          if (state.activeTab === "symbol") renderSymbolTracker();
+        }
+      }
+      // 2. 再拉取最新实时行情并重绘 KPI、持仓表与 4 张图表
+      await refreshLiveQuotes({ silent });
+      if (!silent && refreshBtn) {
+        const t = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+        refreshBtn.textContent = `已刷新 ${t}`;
+        setTimeout(() => {
+          if (refreshBtn) refreshBtn.textContent = "刷新数据与行情";
+        }, 2500);
+      }
+    } catch (err) {
+      if (err && err.status === 401) {
+        if (!silent) {
+          alert("登录会话已过期，请重新输入密码登录。");
+          lockDashboard();
+        }
+        return;
+      }
+      if (!silent) {
+        alert(err.message || "同步数据失败，请检查网络后重试");
+        if (refreshBtn) refreshBtn.textContent = prevRefreshText;
+      }
+    } finally {
+      if (refreshBtn) refreshBtn.disabled = false;
+      if (liveBtn) liveBtn.disabled = false;
+      if (lbl) lbl.textContent = state.liveMode ? "实时估值中" : "实时行情";
+    }
+  }
+
   function startLivePolling() {
     stopLivePolling();
+    let tickCount = 0;
     state.liveTimer = setInterval(() => {
       if (state.data && state.liveMode && !document.hidden) {
-        refreshLiveQuotes({ silent: true });
+        tickCount += 1;
+        // 每 30 秒静默刷新行情；每 2 分钟（第 4 次）顺带静默拉一次云数据库台账，实现 16:20 归档后免刷屏自动出现
+        if (tickCount % 4 === 0 && state.backendMode === "supabase" && state.authToken) {
+          syncFromCloudAndRefreshQuotes({ silent: true });
+        } else {
+          refreshLiveQuotes({ silent: true });
+        }
       }
     }, 30000);
   }
@@ -2047,10 +2116,10 @@
 
     // 绑定看板头部与交互控件
     $("live-quote-btn").addEventListener("click", () => {
-      refreshLiveQuotes({ silent: false });
+      syncFromCloudAndRefreshQuotes({ silent: false });
       startLivePolling();
     });
-    $("live-refresh-btn").addEventListener("click", () => refreshLiveQuotes({ silent: false }));
+    $("live-refresh-btn").addEventListener("click", () => syncFromCloudAndRefreshQuotes({ silent: false }));
     $("live-exit-btn").addEventListener("click", exitLiveMode);
 
     // 绑定在线交易录入与资金维护弹窗控件
