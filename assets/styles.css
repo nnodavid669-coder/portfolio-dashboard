@@ -1631,4 +1631,159 @@ html, body {
   .transfer-form-grid {
     grid-template-columns: 1fr;
   }
+  .admin-stats-grid,
+  .admin-chpwd-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .admin-search {
+    width: 100%;
+  }
+}
+
+/* ==========================================================================
+   7. 隐藏管理员访问审计面板样式
+   ========================================================================== */
+.modal-dialog-wide {
+  max-width: 1060px;
+}
+
+.modal-header-admin {
+  background: linear-gradient(90deg, #0b1324 0%, #1e293b 100%);
+}
+
+.admin-auth-box {
+  max-width: 420px;
+  margin: 12px auto 4px;
+}
+
+.admin-auth-hint {
+  margin: 10px 0 16px;
+  font-size: 12px;
+  color: var(--slate-500);
+  line-height: 1.5;
+}
+
+.admin-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.admin-stat-card {
+  background: #f8fafc;
+  border: 1px solid var(--slate-200);
+  border-radius: 10px;
+  padding: 12px 14px;
+}
+
+.admin-stat-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--slate-500);
+}
+
+.admin-stat-val {
+  margin-top: 6px;
+  font-size: 22px;
+  font-weight: 700;
+  color: var(--navy-900);
+  font-family: var(--font-mono);
+}
+
+.admin-stat-val.alert {
+  color: var(--color-danger);
+}
+
+.admin-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+
+.admin-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.admin-search {
+  width: 230px;
+}
+
+.btn-m-danger-outline {
+  height: 33px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #b91c1c;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.btn-m-danger-outline:hover {
+  background: #fee2e2;
+}
+
+.admin-chpwd-box {
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid var(--slate-200);
+}
+
+.admin-chpwd-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr auto;
+  gap: 10px;
+  align-items: end;
+}
+
+.admin-chpwd-actions {
+  display: flex;
+  align-items: flex-end;
+}
+
+.admin-logs-wrap {
+  max-height: 430px;
+  overflow-y: auto;
+}
+
+.admin-logs-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.ev-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ev-login { background: #ecfdf5; color: #047857; }
+.ev-view { background: #eff6ff; color: #1d4ed8; }
+.ev-failed { background: #fef2f2; color: #b91c1c; }
+.ev-edit { background: #fffbeb; color: #b45309; }
+.ev-admin { background: #f3e8ff; color: #7e22ce; }
+
+.loc-main {
+  font-weight: 600;
+  color: var(--navy-900);
+}
+
+.loc-isp {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--slate-400);
 }

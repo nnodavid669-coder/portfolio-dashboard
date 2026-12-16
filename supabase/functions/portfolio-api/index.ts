@@ -3,12 +3,13 @@ import { createClient } from "npm:@supabase/supabase-js@2.49.1";
 
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-portfolio-token",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-portfolio-token, x-admin-token",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
 const WEEKDAY_CN = ["日", "一", "二", "三", "四", "五", "六"];
 const TOKEN_TTL_MS = 7 * 24 * 3600 * 1000;
+const ADMIN_TOKEN_TTL_MS = 24 * 3600 * 1000;
 
 function jsonResp(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -54,40 +55,284 @@ async function getSigningKey(secretSeed: string): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", digest, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
 }
 
-async function issueToken(secretSeed: string): Promise<string> {
-  const payload = JSON.stringify({ sub: "internal_viewer", iat: Date.now(), exp: Date.now() + TOKEN_TTL_MS });
+async function issueToken(secretSeed: string, sub = "internal_viewer", ttlMs = TOKEN_TTL_MS): Promise<string> {
+  const payload = JSON.stringify({ sub, iat: Date.now(), exp: Date.now() + ttlMs });
   const payloadB64 = bytesToB64(new TextEncoder().encode(payload));
   const key = await getSigningKey(secretSeed);
   const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payloadB64)));
   return `${payloadB64}.${bytesToB64(sig)}`;
 }
 
-async function verifyToken(token: string, secretSeed: string): Promise<boolean> {
-  if (!token || !token.includes(".")) return false;
+async function verifyTokenPayload(token: string, secretSeed: string): Promise<{ valid: boolean; sub?: string }> {
+  if (!token || !token.includes(".")) return { valid: false };
   const [payloadB64, sigB64] = token.split(".", 2);
-  if (!payloadB64 || !sigB64) return false;
+  if (!payloadB64 || !sigB64) return { valid: false };
   try {
     const key = await getSigningKey(secretSeed);
     const expected = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payloadB64)));
     const actual = b64ToBytes(sigB64);
-    if (!timingSafeEqual(expected, actual)) return false;
+    if (!timingSafeEqual(expected, actual)) return { valid: false };
     const decoded = JSON.parse(new TextDecoder().decode(b64ToBytes(payloadB64)));
-    return typeof decoded.exp === "number" && Date.now() < decoded.exp;
+    if (typeof decoded.exp !== "number" || Date.now() >= decoded.exp) {
+      return { valid: false };
+    }
+    return { valid: true, sub: String(decoded.sub || "") };
   } catch {
-    return false;
+    return { valid: false };
   }
 }
 
-async function verifyPassword(supabase: ReturnType<typeof createClient>, password: string): Promise<boolean> {
+async function verifyToken(token: string, secretSeed: string): Promise<boolean> {
+  const res = await verifyTokenPayload(token, secretSeed);
+  return res.valid && (res.sub === "internal_viewer" || res.sub === "admin");
+}
+
+async function verifyAdminToken(token: string, secretSeed: string): Promise<boolean> {
+  const res = await verifyTokenPayload(token, secretSeed);
+  return res.valid && res.sub === "admin";
+}
+
+async function verifyPasswordByKey(supabase: ReturnType<typeof createClient>, keyName: string, password: string): Promise<boolean> {
   if (!password || typeof password !== "string") return false;
   const { data, error } = await supabase
     .from("portfolio_auth_config")
     .select("iterations, salt_b64, hash_b64")
-    .eq("key_name", "internal_access")
+    .eq("key_name", keyName)
     .maybeSingle();
   if (error || !data) return false;
   const derived = await derivePbkdf2(password, b64ToBytes(data.salt_b64), Number(data.iterations || 150000));
   return timingSafeEqual(derived, b64ToBytes(data.hash_b64));
+}
+
+async function verifyPassword(supabase: ReturnType<typeof createClient>, password: string): Promise<boolean> {
+  return verifyPasswordByKey(supabase, "internal_access", password);
+}
+
+async function updatePasswordByKey(supabase: ReturnType<typeof createClient>, keyName: string, newPassword: string): Promise<void> {
+  const salt = new Uint8Array(16);
+  crypto.getRandomValues(salt);
+  const iterations = 150000;
+  const derived = await derivePbkdf2(newPassword, salt, iterations);
+  const { error } = await supabase.from("portfolio_auth_config").upsert(
+    {
+      key_name: keyName,
+      kdf: "PBKDF2-SHA256",
+      iterations,
+      salt_b64: bytesToB64(salt),
+      hash_b64: bytesToB64(derived),
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: "key_name" }
+  );
+  if (error) throw error;
+}
+
+function formatCnDateTime(isoOrDate: string | Date): string {
+  const d = typeof isoOrDate === "string" ? new Date(isoOrDate) : isoOrDate;
+  if (Number.isNaN(d.getTime())) return "";
+  const cn = new Date(d.getTime() + 8 * 3600 * 1000).toISOString();
+  return `${cn.slice(0, 10)} ${cn.slice(11, 19)}`;
+}
+
+// ============================================================================
+// 访问审计：真实 IP 提取、设备摘要解析、多源中文 IP 归属地解析与异步零阻塞落库
+// ============================================================================
+function extractClientIp(req: Request): string {
+  const candidates = [
+    req.headers.get("cf-connecting-ip"),
+    req.headers.get("x-real-ip"),
+    req.headers.get("x-forwarded-for"),
+    req.headers.get("x-client-ip"),
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    const first = raw.split(",")[0].trim().replace(/^::ffff:/i, "");
+    if (first && first !== "unknown") return first;
+  }
+  return "";
+}
+
+function isPrivateOrLocalIp(ip: string): boolean {
+  if (!ip) return true;
+  if (ip === "::1" || ip === "localhost" || ip.startsWith("127.") || ip.startsWith("10.") || ip.startsWith("192.168.")) {
+    return true;
+  }
+  const m172 = ip.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  return false;
+}
+
+function parseDeviceSummary(uaRaw: string): string {
+  const ua = String(uaRaw || "");
+  if (!ua) return "未知设备";
+  let os = "未知系统";
+  if (/iPhone/i.test(ua)) os = "iPhone";
+  else if (/iPad/i.test(ua)) os = "iPad";
+  else if (/Android/i.test(ua)) os = "Android";
+  else if (/Windows NT/i.test(ua)) os = "Windows";
+  else if (/Mac OS X|Macintosh/i.test(ua)) os = "macOS";
+  else if (/Linux/i.test(ua)) os = "Linux";
+
+  let browser = "浏览器";
+  if (/MicroMessenger/i.test(ua)) browser = /wxwork/i.test(ua) ? "企业微信" : "微信内置";
+  else if (/DingTalk/i.test(ua)) browser = "钉钉";
+  else if (/Edg\//i.test(ua)) browser = "Edge";
+  else if (/Chrome\//i.test(ua) && !/Edg\//i.test(ua)) browser = "Chrome";
+  else if (/Safari\//i.test(ua) && !/Chrome\//i.test(ua)) browser = "Safari";
+  else if (/Firefox\//i.test(ua)) browser = "Firefox";
+  else if (/Python|curl|Postman/i.test(ua)) browser = "脚本/API";
+  return `${os} · ${browser}`;
+}
+
+function composeLocationText(country: string, region: string, city: string): string {
+  const parts: string[] = [];
+  for (const item of [country, region, city]) {
+    const t = String(item || "").trim();
+    if (!t) continue;
+    if (!parts.includes(t)) parts.push(t);
+  }
+  return parts.join(" · ") || "未知地区";
+}
+
+async function fetchJsonWithTimeout(url: string, timeoutMs = 2600): Promise<any> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      signal: ctrl.signal,
+      headers: { "User-Agent": "Mozilla/5.0" },
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function resolveIpGeo(
+  supabase: ReturnType<typeof createClient>,
+  ip: string,
+  cfCountryHint = ""
+): Promise<{ country: string; region: string; city: string; isp: string; location: string }> {
+  if (!ip || isPrivateOrLocalIp(ip)) {
+    return { country: "", region: "", city: "", isp: "", location: "本地/内网" };
+  }
+
+  // 1. 优先复用近 7 天内已成功解析的同 IP 归属地缓存（0ms）
+  try {
+    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
+    const { data: cached } = await supabase
+      .from("portfolio_access_logs")
+      .select("ip_country, ip_region, ip_city, ip_isp, ip_location")
+      .eq("ip_address", ip)
+      .gte("visited_at", sevenDaysAgo)
+      .neq("ip_location", "")
+      .neq("ip_location", "未知地区")
+      .order("visited_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (cached && cached.ip_location) {
+      return {
+        country: String(cached.ip_country || ""),
+        region: String(cached.ip_region || ""),
+        city: String(cached.ip_city || ""),
+        isp: String(cached.ip_isp || ""),
+        location: String(cached.ip_location),
+      };
+    }
+  } catch {
+    // 忽略缓存读取异常，继续实时解析
+  }
+
+  // 2. 主源：ip-api.com 简体中文省市与运营商
+  const d1 = await fetchJsonWithTimeout(
+    `http://ip-api.com/json/${encodeURIComponent(ip)}?lang=zh-CN&fields=status,country,regionName,city,isp,org`
+  );
+  if (d1 && d1.status === "success") {
+    const country = String(d1.country || "");
+    const region = String(d1.regionName || "");
+    const city = String(d1.city || "");
+    const isp = String(d1.isp || d1.org || "");
+    return { country, region, city, isp, location: composeLocationText(country, region, city) };
+  }
+
+  // 3. 备用源 1：ipwho.is (HTTPS)
+  const d2 = await fetchJsonWithTimeout(`https://ipwho.is/${encodeURIComponent(ip)}`);
+  if (d2 && d2.success) {
+    const country = String(d2.country || "");
+    const region = String(d2.region || "");
+    const city = String(d2.city || "");
+    const isp = String(d2.connection?.isp || d2.connection?.org || "");
+    return { country, region, city, isp, location: composeLocationText(country, region, city) };
+  }
+
+  // 4. 备用源 2：ipinfo.io (HTTPS)
+  const d3 = await fetchJsonWithTimeout(`https://ipinfo.io/${encodeURIComponent(ip)}/json`);
+  if (d3 && (d3.country || d3.city)) {
+    const country = String(d3.country || "");
+    const region = String(d3.region || "");
+    const city = String(d3.city || "");
+    const isp = String(d3.org || "");
+    return { country, region, city, isp, location: composeLocationText(country, region, city) };
+  }
+
+  if (cfCountryHint) {
+    return { country: cfCountryHint, region: "", city: "", isp: "", location: cfCountryHint };
+  }
+  return { country: "", region: "", city: "", isp: "", location: "未知地区" };
+}
+
+function scheduleAccessLog(
+  supabase: ReturnType<typeof createClient>,
+  req: Request,
+  eventType: string,
+  detail = ""
+): void {
+  const ip = extractClientIp(req);
+  const ua = String(req.headers.get("user-agent") || "").slice(0, 300);
+  const cfCountry = String(req.headers.get("cf-ipcountry") || "").trim();
+  const deviceSummary = parseDeviceSummary(ua);
+
+  const task = (async () => {
+    try {
+      // 对 page_view 做 60 秒轻度去重，避免单次刷新或连点产生重复刷屏行
+      if (eventType === "page_view" && ip) {
+        const oneMinAgo = new Date(Date.now() - 60 * 1000).toISOString();
+        const { data: recent } = await supabase
+          .from("portfolio_access_logs")
+          .select("id")
+          .eq("ip_address", ip)
+          .in("event_type", ["login_success", "page_view"])
+          .gte("visited_at", oneMinAgo)
+          .limit(1)
+          .maybeSingle();
+        if (recent) return;
+      }
+
+      const geo = await resolveIpGeo(supabase, ip, cfCountry);
+      await supabase.from("portfolio_access_logs").insert({
+        event_type: eventType,
+        ip_address: ip || "未知IP",
+        ip_country: geo.country,
+        ip_region: geo.region,
+        ip_city: geo.city,
+        ip_isp: geo.isp,
+        ip_location: geo.location,
+        device_summary: deviceSummary,
+        user_agent: ua,
+        detail,
+      });
+    } catch (e) {
+      console.warn("access log write error:", e);
+    }
+  })();
+
+  const er = (globalThis as any).EdgeRuntime;
+  if (er && typeof er.waitUntil === "function") {
+    er.waitUntil(task);
+  }
 }
 
 function getCnNow(): { dateStr: string; dateTimeStr: string } {
@@ -596,14 +841,118 @@ Deno.serve(async (req: Request) => {
   const action = String(body.action || "");
 
   try {
-    // 1. 登录签发 7 天 HMAC 会话令牌，并直接返回最新全量组合数据
+    // 0. 隐藏管理员登录（独立 admin_access 密码哈希校验，签发 24h admin 角色令牌）
+    if (action === "admin_login") {
+      const ok = await verifyPasswordByKey(supabase, "admin_access", String(body.password || ""));
+      if (!ok) {
+        scheduleAccessLog(supabase, req, "admin_login_failed", "管理员密码校验未通过");
+        return jsonResp({ error: "管理员密码错误。" }, 401);
+      }
+      const adminToken = await issueToken(serviceKey, "admin", ADMIN_TOKEN_TTL_MS);
+      scheduleAccessLog(supabase, req, "admin_login", "管理员登录访问审计面板");
+      return jsonResp({ ok: true, adminToken });
+    }
+
+    // 0.5 管理员专属接口（严格要求独立 admin 角色令牌，普通访客令牌直接返回 403）
+    if (action === "admin_get_logs" || action === "admin_change_password") {
+      const adminHdr = req.headers.get("x-admin-token") || "";
+      const isAdmin = adminHdr ? await verifyAdminToken(adminHdr, serviceKey) : false;
+      if (!isAdmin) {
+        return jsonResp({ error: "需要有效的管理员登录会话。" }, 403);
+      }
+
+      if (action === "admin_get_logs") {
+        const rawLimit = Number(body.limit || 200);
+        const limit = Math.max(10, Math.min(500, Number.isFinite(rawLimit) ? rawLimit : 200));
+        const { data: rows, error: logErr } = await supabase
+          .from("portfolio_access_logs")
+          .select("id, visited_at, event_type, ip_address, ip_country, ip_region, ip_city, ip_isp, ip_location, device_summary, detail")
+          .order("visited_at", { ascending: false })
+          .limit(limit);
+        if (logErr) throw logErr;
+
+        // 统计近 7 天真实访客指标（排除管理员自身操作）
+        const sevenDaysAgoIso = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
+        const { data: statRows } = await supabase
+          .from("portfolio_access_logs")
+          .select("visited_at, event_type, ip_address")
+          .gte("visited_at", sevenDaysAgoIso)
+          .limit(2000);
+
+        const todayCn = getCnNow().dateStr;
+        const visitorEvents = new Set(["login_success", "page_view", "trade_edit"]);
+        let todayVisits = 0;
+        let last7dVisits = 0;
+        let failedAttempts7d = 0;
+        const ipSet = new Set<string>();
+
+        for (const r of statRows || []) {
+          const ev = String(r.event_type || "");
+          const dtCn = formatCnDateTime(String(r.visited_at || "")).slice(0, 10);
+          if (visitorEvents.has(ev)) {
+            last7dVisits += 1;
+            if (dtCn === todayCn) todayVisits += 1;
+            if (r.ip_address) ipSet.add(String(r.ip_address));
+          } else if (ev === "login_failed" || ev === "admin_login_failed") {
+            failedAttempts7d += 1;
+          }
+        }
+
+        const logs = (rows || []).map((r: any) => ({
+          id: Number(r.id),
+          visitedAt: String(r.visited_at || ""),
+          visitedAtCn: formatCnDateTime(String(r.visited_at || "")),
+          eventType: String(r.event_type || ""),
+          ipAddress: String(r.ip_address || ""),
+          ipCountry: String(r.ip_country || ""),
+          ipRegion: String(r.ip_region || ""),
+          ipCity: String(r.ip_city || ""),
+          ipIsp: String(r.ip_isp || ""),
+          ipLocation: String(r.ip_location || "未知地区"),
+          deviceSummary: String(r.device_summary || ""),
+          detail: String(r.detail || ""),
+        }));
+
+        return jsonResp({
+          ok: true,
+          stats: {
+            todayVisits,
+            last7dVisits,
+            uniqueIps7d: ipSet.size,
+            failedAttempts7d,
+            returnedCount: logs.length,
+          },
+          logs,
+        });
+      }
+
+      if (action === "admin_change_password") {
+        const currentPassword = String(body.currentPassword || "");
+        const newPassword = String(body.newPassword || "");
+        if (newPassword.length < 6) {
+          return jsonResp({ error: "新管理员密码长度不能少于 6 位。" }, 400);
+        }
+        const curOk = await verifyPasswordByKey(supabase, "admin_access", currentPassword);
+        if (!curOk) {
+          return jsonResp({ error: "当前管理员密码不正确。" }, 401);
+        }
+        await updatePasswordByKey(supabase, "admin_access", newPassword);
+        const newAdminToken = await issueToken(serviceKey, "admin", ADMIN_TOKEN_TTL_MS);
+        scheduleAccessLog(supabase, req, "admin_login", "已在线更新管理员密码");
+        return jsonResp({ ok: true, adminToken: newAdminToken });
+      }
+    }
+
+    // 1. 普通访客登录签发 7 天 HMAC 会话令牌，并直接返回最新全量组合数据
     if (action === "login") {
       const ok = await verifyPassword(supabase, String(body.password || ""));
       if (!ok) {
+        scheduleAccessLog(supabase, req, "login_failed", "访客密码错误");
         return jsonResp({ error: "密码错误，请重新输入内部访问密码。" }, 401);
       }
       const token = await issueToken(serviceKey);
       const portfolio = await buildPortfolioResponse(supabase);
+      scheduleAccessLog(supabase, req, "login_success", "密码登录查看看板");
       return jsonResp({ ok: true, token, portfolio });
     }
 
@@ -619,9 +968,17 @@ Deno.serve(async (req: Request) => {
     if (!acct) return jsonResp({ error: "账户不存在" }, 404);
     const accountId = Number(acct.id);
 
-    // 读取最新全量数据
+    // 读取最新全量数据（后台 2 分钟静默轮询带 silent:true 不重复记入访问日志）
     if (action === "get_portfolio") {
       const portfolio = await buildPortfolioResponse(supabase);
+      if (!body.silent) {
+        scheduleAccessLog(
+          supabase,
+          req,
+          "page_view",
+          body.manualRefresh ? "手动刷新云端数据" : "免密令牌打开看板"
+        );
+      }
       return jsonResp({ ok: true, portfolio });
     }
 
@@ -687,6 +1044,7 @@ Deno.serve(async (req: Request) => {
 
       await recomputeAndPersist(supabase, accountId);
       const portfolio = await buildPortfolioResponse(supabase);
+      scheduleAccessLog(supabase, req, "trade_edit", `保存 ${tradeDate} 持仓与现金（${holdings.length} 只标的）`);
       return jsonResp({ ok: true, portfolio });
     }
 
@@ -712,6 +1070,7 @@ Deno.serve(async (req: Request) => {
 
       await recomputeAndPersist(supabase, accountId);
       const portfolio = await buildPortfolioResponse(supabase);
+      scheduleAccessLog(supabase, req, "trade_edit", `登记资金流水 ${transferDate} ${transferType} ${amount}`);
       return jsonResp({ ok: true, portfolio });
     }
 
@@ -728,6 +1087,7 @@ Deno.serve(async (req: Request) => {
 
       await recomputeAndPersist(supabase, accountId);
       const portfolio = await buildPortfolioResponse(supabase);
+      scheduleAccessLog(supabase, req, "trade_edit", `删除资金流水 #${id}`);
       return jsonResp({ ok: true, portfolio });
     }
 

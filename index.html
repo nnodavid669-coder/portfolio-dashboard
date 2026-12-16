@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="robots" content="noindex, nofollow" />
   <title>股票投资组合 · 内部净值与持仓监控看板</title>
-  <link rel="stylesheet" href="./assets/styles.css?v=20261214e" />
+  <link rel="stylesheet" href="./assets/styles.css?v=20261216a" />
   <!-- ECharts 5 主 CDN + 多源容灾加载，保障海内外与微信浏览器极速打开 -->
   <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"
           onerror="this.onerror=null;this.src='https://unpkg.com/echarts@5.5.1/dist/echarts.min.js';"></script>
@@ -20,7 +20,7 @@
   <section id="login-gate" class="login-gate">
     <div id="login-card" class="login-card">
       <div class="login-brand">
-        <div class="login-logo" aria-hidden="true">
+        <div id="login-logo-trigger" class="login-logo" aria-hidden="true">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
             <path d="M9 12l2 2 4-4"></path>
@@ -81,7 +81,7 @@
     <header class="top-header">
       <div class="header-inner">
         <div class="brand-area">
-          <div class="brand-icon" aria-hidden="true">
+          <div id="brand-icon-trigger" class="brand-icon" aria-hidden="true">
             <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <polyline points="22 7 13.5 15.5 8.5 10.5 2 17"></polyline>
               <polyline points="16 7 22 7 22 13"></polyline>
@@ -402,6 +402,93 @@
     </div>
   </div>
 
-  <script src="./assets/app.js?v=20261214f"></script>
+  <!-- ======================================================================
+       4. 隐藏管理员登录与访问审计弹窗（默认完全不可见，仅通过隐藏暗号/快捷键呼出）
+       ====================================================================== -->
+  <div id="admin-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title">
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header modal-header-admin">
+        <div>
+          <h3 id="admin-modal-title" class="modal-title">访问安全审计中心</h3>
+          <p class="modal-subtitle">管理员专属视图 · 实时追踪访问时间、来源 IP 与归属地</p>
+        </div>
+        <button type="button" id="close-admin-modal-btn" class="modal-close" aria-label="关闭窗口">&times;</button>
+      </div>
+
+      <div id="admin-feedback" class="modal-feedback hidden"></div>
+
+      <!-- 视图 A：独立管理员密码验证 -->
+      <div id="admin-login-view" class="modal-body">
+        <form id="admin-login-form" class="admin-auth-box" autocomplete="off">
+          <div class="m-field">
+            <label for="admin-pwd-input">管理员独立密码</label>
+            <div class="pwd-input-wrap">
+              <input id="admin-pwd-input" type="password" class="pwd-input" placeholder="请输入管理员密码" required />
+              <button type="button" id="toggle-admin-pwd-btn" class="pwd-toggle" title="显示/隐藏密码" aria-label="显示或隐藏密码">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <p class="admin-auth-hint">独立管理员会话仅保存在当前浏览器标签页，关闭窗口自动失效。</p>
+          <div class="modal-footer">
+            <button type="button" id="btn-admin-cancel" class="btn-m-cancel">取消</button>
+            <button type="submit" id="btn-admin-login-submit" class="btn-m-submit">进入审计中心</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- 视图 B：访问日志审计面板 -->
+      <div id="admin-panel-view" class="modal-body hidden">
+        <div id="admin-stats-grid" class="admin-stats-grid"></div>
+
+        <div class="admin-toolbar">
+          <div class="admin-filters">
+            <select id="admin-event-filter" class="m-input">
+              <option value="all">全部事件</option>
+              <option value="visitor">仅访客访问（登录 / 浏览）</option>
+              <option value="failed">仅密码错误告警</option>
+              <option value="trade_edit">仅在线数据变更</option>
+              <option value="admin">仅管理员操作</option>
+            </select>
+            <input type="text" id="admin-search-input" class="m-input admin-search" placeholder="搜索 IP、省市、运营商或设备..." />
+          </div>
+          <div class="toolbar-btns">
+            <button type="button" id="btn-admin-refresh" class="btn-m-teal">刷新日志</button>
+            <button type="button" id="btn-admin-export" class="btn-m-secondary">导出 CSV</button>
+            <button type="button" id="btn-admin-toggle-pwd" class="btn-m-primary-outline">修改密码</button>
+            <button type="button" id="btn-admin-logout" class="btn-m-danger-outline">退出管理</button>
+          </div>
+        </div>
+
+        <!-- 折叠式：修改管理员密码 -->
+        <form id="admin-chpwd-box" class="admin-chpwd-box hidden" autocomplete="off">
+          <div class="admin-chpwd-grid">
+            <div class="m-field">
+              <label for="admin-old-pwd">当前管理员密码</label>
+              <input type="password" id="admin-old-pwd" class="m-input" required />
+            </div>
+            <div class="m-field">
+              <label for="admin-new-pwd">新管理员密码（至少 6 位）</label>
+              <input type="password" id="admin-new-pwd" class="m-input" minlength="6" required />
+            </div>
+            <div class="m-field">
+              <label for="admin-confirm-pwd">确认新密码</label>
+              <input type="password" id="admin-confirm-pwd" class="m-input" minlength="6" required />
+            </div>
+            <div class="admin-chpwd-actions">
+              <button type="submit" id="btn-admin-save-pwd" class="btn-m-submit">更新密码</button>
+            </div>
+          </div>
+        </form>
+
+        <div id="admin-logs-wrap" class="modal-table-wrap admin-logs-wrap"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./assets/app.js?v=20261216a"></script>
 </body>
 </html>

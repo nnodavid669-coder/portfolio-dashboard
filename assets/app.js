@@ -8,6 +8,7 @@
   const SUPABASE_PUBLISHABLE_KEY = "sb_publishable_Hx-2lD6o-_cwLdG4DOLOAw_m5-snSio";
   const LEGACY_SESSION_KEY = "portfolio_internal_auth_v1";
   const TOKEN_STORAGE_KEY = "portfolio_supabase_token_v2";
+  const ADMIN_TOKEN_KEY = "portfolio_admin_session_v1";
   const SCHEME_KEY = "portfolio_color_scheme_v1";
   const REMEMBER_DAYS = 7;
 
@@ -15,6 +16,9 @@
   const state = {
     encPayload: null,
     authToken: null,
+    adminToken: null,
+    adminLogs: [],
+    adminStats: null,
     backendMode: "supabase", // "supabase" | "offline"
     data: null,
     selectedDate: null,
@@ -1520,10 +1524,13 @@
     }
 
     try {
-      // 1. 先同步云端最新台账与持仓（确保 16:20 自动收盘或他人刚录入的交易立即生效）
+      // 1. 先同步云端最新台账与持仓（确保 16:20 自动收盘或他人刚录入的交易立即生效；后台静默轮询不写访问日志）
       if (state.backendMode === "supabase" && state.authToken) {
         const wasOnLatest = state.selectedDate === state.data.meta.latestDate;
-        const resp = await callPortfolioApi("get_portfolio");
+        const resp = await callPortfolioApi("get_portfolio", {
+          silent: Boolean(silent),
+          manualRefresh: !silent,
+        });
         if (resp && resp.portfolio) {
           state.data = resp.portfolio;
           if (wasOnLatest || !state.selectedDate) {
@@ -1966,10 +1973,381 @@
     }
   }
 
+  // ==========================================================================
+  // 8.8 隐藏管理员入口与访客访问审计面板（仅管理员独立会话可访问）
+  // ==========================================================================
+  function saveAdminToken(token) {
+    state.adminToken = token;
+    try {
+      sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
+    } catch (_) {}
+  }
+
+  function loadAdminToken() {
+    if (state.adminToken) return state.adminToken;
+    try {
+      const t = sessionStorage.getItem(ADMIN_TOKEN_KEY);
+      if (t) state.adminToken = t;
+      return t || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function clearAdminToken() {
+    state.adminToken = null;
+    state.adminLogs = [];
+    state.adminStats = null;
+    try {
+      sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+    } catch (_) {}
+  }
+
+  async function callAdminApi(action, payload = {}, tokenOverride = null) {
+    const headers = {
+      "Content-Type": "application/json",
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+    };
+    const tok = tokenOverride !== null ? tokenOverride : loadAdminToken();
+    if (tok) {
+      headers["x-admin-token"] = tok;
+    }
+    const resp = await fetch(SUPABASE_API_URL, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ action, ...payload }),
+    });
+    let data = {};
+    try {
+      data = await resp.json();
+    } catch (_) {
+      data = {};
+    }
+    if (!resp.ok) {
+      const err = new Error(data.error || `管理员接口异常 (${resp.status})`);
+      err.status = resp.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function showAdminFeedback(msg, type = "error") {
+    const el = $("admin-feedback");
+    if (!msg) {
+      el.classList.add("hidden");
+      el.textContent = "";
+      return;
+    }
+    el.className = `modal-feedback ${type}`;
+    el.textContent = msg;
+    el.classList.remove("hidden");
+  }
+
+  function formatAuditEventMeta(eventType) {
+    const map = {
+      login_success: { label: "密码登录", cls: "ev-login" },
+      page_view: { label: "访问看板", cls: "ev-view" },
+      login_failed: { label: "访客密错", cls: "ev-failed" },
+      trade_edit: { label: "在线改账", cls: "ev-edit" },
+      admin_login: { label: "管理员登录", cls: "ev-admin" },
+      admin_login_failed: { label: "管密错误", cls: "ev-failed" },
+    };
+    return map[eventType] || { label: eventType || "访问", cls: "ev-view" };
+  }
+
+  function getFilteredAdminLogs() {
+    const filter = $("admin-event-filter") ? $("admin-event-filter").value : "all";
+    const kw = ($("admin-search-input") ? $("admin-search-input").value : "").trim().toLowerCase();
+
+    return (state.adminLogs || []).filter((r) => {
+      if (filter === "visitor" && !["login_success", "page_view"].includes(r.eventType)) return false;
+      if (filter === "failed" && !["login_failed", "admin_login_failed"].includes(r.eventType)) return false;
+      if (filter === "trade_edit" && r.eventType !== "trade_edit") return false;
+      if (filter === "admin" && !["admin_login", "admin_login_failed"].includes(r.eventType)) return false;
+      if (kw) {
+        const hay = `${r.visitedAtCn} ${r.ipAddress} ${r.ipLocation} ${r.ipIsp} ${r.deviceSummary} ${r.detail}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderAdminAuditView() {
+    const st = state.adminStats || { todayVisits: 0, last7dVisits: 0, uniqueIps7d: 0, failedAttempts7d: 0 };
+    $("admin-stats-grid").innerHTML = `
+      <div class="admin-stat-card">
+        <div class="admin-stat-label">今日访客访问</div>
+        <div class="admin-stat-val">${fmtInt(st.todayVisits)}</div>
+      </div>
+      <div class="admin-stat-card">
+        <div class="admin-stat-label">近 7 天总访问</div>
+        <div class="admin-stat-val">${fmtInt(st.last7dVisits)}</div>
+      </div>
+      <div class="admin-stat-card">
+        <div class="admin-stat-label">近 7 天独立 IP</div>
+        <div class="admin-stat-val">${fmtInt(st.uniqueIps7d)}</div>
+      </div>
+      <div class="admin-stat-card">
+        <div class="admin-stat-label">近 7 天密码错误</div>
+        <div class="admin-stat-val ${st.failedAttempts7d > 0 ? "alert" : ""}">${fmtInt(st.failedAttempts7d)}</div>
+      </div>`;
+
+    const list = getFilteredAdminLogs();
+    const wrap = $("admin-logs-wrap");
+    if (!list.length) {
+      wrap.innerHTML = `<div class="empty-state">当前筛选条件下暂无访问记录</div>`;
+      return;
+    }
+
+    const rowsHtml = list
+      .map((r) => {
+        const ev = formatAuditEventMeta(r.eventType);
+        const ispHtml = r.ipIsp ? `<div class="loc-isp">${escapeHtml(r.ipIsp)}</div>` : "";
+        return `
+        <tr>
+          <td class="center num">${escapeHtml(r.visitedAtCn)}</td>
+          <td class="center"><span class="ev-badge ${ev.cls}">${escapeHtml(ev.label)}</span></td>
+          <td class="center"><span class="code-chip">${escapeHtml(r.ipAddress || "-")}</span></td>
+          <td class="left">
+            <div class="loc-main">${escapeHtml(r.ipLocation || "未知地区")}</div>
+            ${ispHtml}
+          </td>
+          <td class="center">${escapeHtml(r.deviceSummary || "-")}</td>
+          <td class="left" style="color:#64748b;">${escapeHtml(r.detail || "-")}</td>
+        </tr>`;
+      })
+      .join("");
+
+    wrap.innerHTML = `
+      <table class="data-table admin-logs-table">
+        <thead>
+          <tr>
+            <th class="center">访问时间（北京时间）</th>
+            <th class="center">事件类型</th>
+            <th class="center">IP 地址</th>
+            <th class="left">IP 所在地 / 运营商</th>
+            <th class="center">访问设备</th>
+            <th class="left">操作说明</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>`;
+  }
+
+  async function loadAdminLogs() {
+    const refreshBtn = $("btn-admin-refresh");
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "加载中...";
+    }
+    try {
+      const resp = await callAdminApi("admin_get_logs", { limit: 300 });
+      state.adminStats = resp.stats || null;
+      state.adminLogs = resp.logs || [];
+      $("admin-login-view").classList.add("hidden");
+      $("admin-panel-view").classList.remove("hidden");
+      renderAdminAuditView();
+    } catch (err) {
+      if (err && (err.status === 401 || err.status === 403)) {
+        clearAdminToken();
+        $("admin-panel-view").classList.add("hidden");
+        $("admin-login-view").classList.remove("hidden");
+        showAdminFeedback("管理员会话已过期，请重新输入管理员密码。");
+        setTimeout(() => $("admin-pwd-input") && $("admin-pwd-input").focus(), 40);
+      } else {
+        showAdminFeedback(err.message || "加载访问日志失败，请稍后重试。");
+      }
+    } finally {
+      if (refreshBtn) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = "刷新日志";
+      }
+    }
+  }
+
+  function openAdminModal() {
+    showAdminFeedback("");
+    $("admin-chpwd-box").classList.add("hidden");
+    $("admin-modal").classList.remove("hidden");
+
+    const tok = loadAdminToken();
+    if (tok) {
+      $("admin-login-view").classList.add("hidden");
+      $("admin-panel-view").classList.remove("hidden");
+      loadAdminLogs();
+    } else {
+      $("admin-panel-view").classList.add("hidden");
+      $("admin-login-view").classList.remove("hidden");
+      $("admin-pwd-input").value = "";
+      setTimeout(() => $("admin-pwd-input").focus(), 40);
+    }
+  }
+
+  function closeAdminModal() {
+    $("admin-modal").classList.add("hidden");
+    showAdminFeedback("");
+    $("admin-pwd-input").value = "";
+  }
+
+  async function handleAdminLoginSubmit(e) {
+    e.preventDefault();
+    const pwd = $("admin-pwd-input").value;
+    if (!pwd) return;
+    const btn = $("btn-admin-login-submit");
+    btn.disabled = true;
+    btn.textContent = "正在验证...";
+    showAdminFeedback("");
+    try {
+      const resp = await callAdminApi("admin_login", { password: pwd }, "");
+      saveAdminToken(resp.adminToken);
+      $("admin-pwd-input").value = "";
+      await loadAdminLogs();
+    } catch (err) {
+      showAdminFeedback(err.message || "管理员验证失败。");
+      $("admin-pwd-input").select();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "进入审计中心";
+    }
+  }
+
+  async function handleAdminChangePwdSubmit(e) {
+    e.preventDefault();
+    const curPwd = $("admin-old-pwd").value;
+    const newPwd = $("admin-new-pwd").value;
+    const confirmPwd = $("admin-confirm-pwd").value;
+    if (newPwd.length < 6) {
+      showAdminFeedback("新管理员密码长度不能少于 6 位。");
+      return;
+    }
+    if (newPwd !== confirmPwd) {
+      showAdminFeedback("两次输入的新密码不一致。");
+      return;
+    }
+    const btn = $("btn-admin-save-pwd");
+    btn.disabled = true;
+    btn.textContent = "更新中...";
+    showAdminFeedback("");
+    try {
+      const resp = await callAdminApi("admin_change_password", {
+        currentPassword: curPwd,
+        newPassword: newPwd,
+      });
+      if (resp.adminToken) saveAdminToken(resp.adminToken);
+      $("admin-old-pwd").value = "";
+      $("admin-new-pwd").value = "";
+      $("admin-confirm-pwd").value = "";
+      $("admin-chpwd-box").classList.add("hidden");
+      showAdminFeedback("管理员密码已安全更新并生效。", "success");
+    } catch (err) {
+      showAdminFeedback(err.message || "修改管理员密码失败。");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "更新密码";
+    }
+  }
+
+  function exportAdminLogsCsv() {
+    const list = getFilteredAdminLogs();
+    if (!list.length) {
+      showAdminFeedback("当前没有可导出的访问记录。");
+      return;
+    }
+    const header = ["访问时间(北京时间)", "事件类型", "IP地址", "IP所在地", "运营商", "访问设备", "操作说明"];
+    const rows = list.map((r) => [
+      r.visitedAtCn,
+      formatAuditEventMeta(r.eventType).label,
+      r.ipAddress,
+      r.ipLocation,
+      r.ipIsp,
+      r.deviceSummary,
+      r.detail,
+    ]);
+    downloadCsv(`访问审计日志_${getCnTodayStr()}.csv`, [header, ...rows]);
+  }
+
+  function bindHiddenAdminTriggers() {
+    // 1. 连续点击登录页盾牌或看板左上角品牌图标 5 次（3 秒内），手机与电脑均可用，界面零痕迹
+    let tapCount = 0;
+    let tapTimer = null;
+    const onSecretTap = () => {
+      tapCount += 1;
+      clearTimeout(tapTimer);
+      if (tapCount >= 5) {
+        tapCount = 0;
+        openAdminModal();
+        return;
+      }
+      tapTimer = setTimeout(() => {
+        tapCount = 0;
+      }, 2800);
+    };
+    const t1 = $("login-logo-trigger");
+    const t2 = $("brand-icon-trigger");
+    if (t1) t1.addEventListener("click", onSecretTap);
+    if (t2) t2.addEventListener("click", onSecretTap);
+
+    // 2. 桌面快捷键 Ctrl + Shift + A（Mac 兼容 Cmd + Shift + A）
+    document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && String(e.key || "").toLowerCase() === "a") {
+        e.preventDefault();
+        openAdminModal();
+      }
+    });
+
+    // 3. 绑定管理员弹窗内部交互
+    $("close-admin-modal-btn").addEventListener("click", closeAdminModal);
+    $("btn-admin-cancel").addEventListener("click", closeAdminModal);
+    $("admin-modal").addEventListener("click", (e) => {
+      if (e.target === $("admin-modal")) closeAdminModal();
+    });
+    $("toggle-admin-pwd-btn").addEventListener("click", () => {
+      const inp = $("admin-pwd-input");
+      inp.type = inp.type === "password" ? "text" : "password";
+      inp.focus();
+    });
+    $("admin-login-form").addEventListener("submit", handleAdminLoginSubmit);
+    $("admin-event-filter").addEventListener("change", renderAdminAuditView);
+    $("admin-search-input").addEventListener("input", renderAdminAuditView);
+    $("btn-admin-refresh").addEventListener("click", loadAdminLogs);
+    $("btn-admin-export").addEventListener("click", exportAdminLogsCsv);
+    $("btn-admin-toggle-pwd").addEventListener("click", () => {
+      $("admin-chpwd-box").classList.toggle("hidden");
+      showAdminFeedback("");
+    });
+    $("admin-chpwd-box").addEventListener("submit", handleAdminChangePwdSubmit);
+    $("btn-admin-logout").addEventListener("click", () => {
+      clearAdminToken();
+      $("admin-panel-view").classList.add("hidden");
+      $("admin-login-view").classList.remove("hidden");
+      $("admin-pwd-input").value = "";
+      showAdminFeedback("已安全退出管理员会话。", "success");
+    });
+
+    // 4. 暗号 URL 触发（#admin 或 ?mode=admin），打开后立即悄悄抹去地址栏暗号参数
+    const checkHashOrQuery = () => {
+      const hasHash = window.location.hash === "#admin";
+      const params = new URLSearchParams(window.location.search);
+      const hasQuery = params.get("mode") === "admin";
+      if (hasHash || hasQuery) {
+        if (hasQuery) params.delete("mode");
+        const cleanSearch = params.toString() ? `?${params.toString()}` : "";
+        try {
+          window.history.replaceState(null, "", `${window.location.pathname}${cleanSearch}`);
+        } catch (_) {}
+        openAdminModal();
+      }
+    };
+    window.addEventListener("hashchange", checkHashOrQuery);
+    checkHashOrQuery();
+  }
+
   function lockDashboard() {
     stopLivePolling();
     clearSessionToken();
     closeTradeModal();
+    closeAdminModal();
+    clearAdminToken();
     state.authToken = null;
     state.data = null;
     state.liveMode = false;
@@ -2132,8 +2510,9 @@
       if (e.target === $("trade-modal")) closeTradeModal();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !$("trade-modal").classList.contains("hidden")) {
-        closeTradeModal();
+      if (e.key === "Escape") {
+        if (!$("admin-modal").classList.contains("hidden")) closeAdminModal();
+        else if (!$("trade-modal").classList.contains("hidden")) closeTradeModal();
       }
     });
     document.querySelectorAll("#modal-tabs .modal-tab-btn").forEach((btn) => {
@@ -2203,6 +2582,9 @@
     window.addEventListener("resize", () => {
       Object.values(state.charts).forEach((ch) => ch && ch.resize());
     });
+
+    // 绑定隐藏管理员访问审计入口与交互
+    bindHiddenAdminTriggers();
 
     $("enc-updated-hint").textContent = "Supabase 云端数据库就绪";
 
