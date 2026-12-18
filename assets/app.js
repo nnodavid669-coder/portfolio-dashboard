@@ -2295,11 +2295,18 @@
       }
     });
 
-    // 3. 绑定管理员弹窗内部交互
+    // 3. 绑定管理员弹窗内部交互（仅当按下与松开都在遮罩层本身时才关闭，防止拖选文字误关）
     $("close-admin-modal-btn").addEventListener("click", closeAdminModal);
     $("btn-admin-cancel").addEventListener("click", closeAdminModal);
+    let adminBackdropMouseDown = false;
+    $("admin-modal").addEventListener("mousedown", (e) => {
+      adminBackdropMouseDown = e.target === $("admin-modal");
+    });
     $("admin-modal").addEventListener("click", (e) => {
-      if (e.target === $("admin-modal")) closeAdminModal();
+      if (adminBackdropMouseDown && e.target === $("admin-modal")) {
+        closeAdminModal();
+      }
+      adminBackdropMouseDown = false;
     });
     $("toggle-admin-pwd-btn").addEventListener("click", () => {
       const inp = $("admin-pwd-input");
@@ -2501,16 +2508,16 @@
     $("live-exit-btn").addEventListener("click", exitLiveMode);
 
     // 绑定在线交易录入与资金维护弹窗控件
+    // 说明：交易录入表单不绑定点击遮罩自动关闭，避免拖选金额/数字滑出弹窗边缘或误点外部导致已填内容丢失
     $("open-trade-modal-btn").addEventListener("click", () => openTradeModal("day"));
     $("close-trade-modal-btn").addEventListener("click", closeTradeModal);
     $("btn-cancel-day").addEventListener("click", closeTradeModal);
     $("btn-cancel-tr").addEventListener("click", closeTradeModal);
     $("btn-close-sync").addEventListener("click", closeTradeModal);
-    $("trade-modal").addEventListener("click", (e) => {
-      if (e.target === $("trade-modal")) closeTradeModal();
-    });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.isComposing) {
+        const tag = document.activeElement ? document.activeElement.tagName : "";
+        if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
         if (!$("admin-modal").classList.contains("hidden")) closeAdminModal();
         else if (!$("trade-modal").classList.contains("hidden")) closeTradeModal();
       }
